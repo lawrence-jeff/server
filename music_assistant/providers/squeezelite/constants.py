@@ -20,6 +20,9 @@ CONF_STORED_POWER = "stored_power"
 # category for caching previous player state (bumped to invalidate old format)
 CACHE_CATEGORY_PREV_STATE = 1
 
+# a Squeezebox Radio and a Boom have six preset buttons; every other player gets ten presets
+SIX_PRESET_MODELS = frozenset({"baby", "boom"})
+
 DEFAULT_PLAYER_VOLUME = 20
 DEFAULT_VISUALIZATION = SlimVisualisationType.NONE
 
@@ -58,3 +61,28 @@ CONF_ENTRY_VISUALIZATION = ConfigEntry(
     advanced=True,
     depends_on=CONF_DISPLAY,
 )
+
+# what a tap on a track in a list does, a player setting as Lyrion's "Play Other Songs In Album": play it with the
+# tracks after it in its album, playlist or podcast (the default, as on Lyrion), play only it, or add it to the queue
+CONF_TRACK_SELECT = "track_select"
+TRACK_SELECT_PLAY_ALL = "play_all"
+TRACK_SELECT_PLAY = "play"
+TRACK_SELECT_ADD = "add"
+# the request parameter the browse handler passes the setting to the lists in
+TRACK_SELECT_KWARG = "_track_select"
+CONF_ENTRY_TRACK_SELECT = ConfigEntry(
+    key=CONF_TRACK_SELECT,
+    type=ConfigEntryType.STRING,
+    default_value=TRACK_SELECT_PLAY_ALL,
+    options=[
+        ConfigValueOption(TRACK_SELECT_PLAY_ALL),
+        ConfigValueOption(TRACK_SELECT_PLAY),
+        ConfigValueOption(TRACK_SELECT_ADD),
+    ],
+    required=False,
+)
+
+# the devices whose firmware Ralph Irving's community firmware replaces (Squeezebox Radio and Touch; the Controller is not
+# a player): their player settings recommend it while they run Logitech's last firmware (7.x)
+COMMUNITY_FIRMWARE_MODELS = frozenset({"baby", "fab4"})
+COMMUNITY_FIRMWARE_FIRST_MAJOR = 8

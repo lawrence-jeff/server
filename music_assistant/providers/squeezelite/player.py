@@ -39,7 +39,10 @@ from music_assistant.providers.sendspin.bridge_manager import evaluate_bridge_of
 from . import browseuser, haextras  # HA-EXTRAS
 from .browselibrary import art_ref_for_item, cover_icon
 from .constants import (
+    COMMUNITY_FIRMWARE_FIRST_MAJOR,
+    COMMUNITY_FIRMWARE_MODELS,
     CONF_ENTRY_DISPLAY,
+    CONF_ENTRY_TRACK_SELECT,
     CONF_ENTRY_VISUALIZATION,
     CONF_STORED_MUTED,
     CONF_STORED_POWER,
@@ -48,6 +51,7 @@ from .constants import (
     REPEATMODE_BY_LMS_VALUE,
     REPEATMODE_MAP,
     SAMPLE_RATES,
+    SIX_PRESET_MODELS,
     STATE_MAP,
 )
 
@@ -218,6 +222,22 @@ class SqueezelitePlayer(PlayerProtocol):
         # here on a change is kept for the next connect
         self._power_tracking = PlayerFeature.POWER in self.supported_features
 
+    @property
+    def preset_count(self) -> int:
+        """Return how many presets the device has: six on a Squeezebox Radio or Boom, else ten."""
+        model = (getattr(self.client, "_capabilities", None) or {}).get("Model")
+        return 6 if {model, self.client.device_type} & SIX_PRESET_MODELS else 10
+
+    async def set_preset(self, slot: int, uri: str) -> None:
+        """
+        Store an item as one of the player's presets and hand the presets to the device.
+
+        :param slot: The number of the preset, from 1.
+        :param uri: The uri of the item.
+        """
+        self.mass.config.set_protocol_value(self.protocol_id, f"preset_{slot}", uri)
+        await self._set_preset_items()
+
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return all (provider/player specific) Config Entries for the player."""
         base_entries = await super().get_config_entries()
@@ -227,7 +247,13 @@ class SqueezelitePlayer(PlayerProtocol):
             presets.append(ConfigValueOption(playlist.uri, title=playlist.name))
         async for radio in self.mass.music.radio.iter_library_items(True):
             presets.append(ConfigValueOption(radio.uri, title=radio.name))
-        preset_count = 10
+        # a preset saved on the device (holding its preset button) can be any item, such as a
+        # track or an album: it is offered too, so the setting shows it instead of an empty choice
+        offered = {option.value for option in presets}
+        for preset in self.client.presets:
+            if preset.uri and preset.uri not in offered and "://" in preset.uri:
+                presets.append(ConfigValueOption(preset.uri, title=preset.text))
+                offered.add(preset.uri)
         preset_entries = [
             ConfigEntry(
                 key=f"preset_{index}",
@@ -238,12 +264,14 @@ class SqueezelitePlayer(PlayerProtocol):
                 category="presets",
                 required=False,
             )
-            for index in range(1, preset_count + 1)
+            for index in range(1, self.preset_count + 1)
         ]
         return [
             *base_entries,
+            *self._firmware_hint(),
             *preset_entries,
             CONF_ENTRY_SYNC_ADJUST,
+            CONF_ENTRY_TRACK_SELECT,
             CONF_ENTRY_DISPLAY,
             CONF_ENTRY_VISUALIZATION,
             haextras.CONFIG_ENTRY,  # HA-EXTRAS
@@ -517,7 +545,8 @@ class SqueezelitePlayer(PlayerProtocol):
             preset_index = int(preset_id) - 1
             if len(self.client.presets) >= preset_index + 1:
                 preset = self.client.presets[preset_index]
-                await self.mass.player_queues.play_media(queue.queue_id, preset.uri)
+                if preset.uri:  # not a preset that is not set
+                    await self.mass.player_queues.play_media(queue.queue_id, preset.uri)
         elif event_data == "button repeat" or event_data.startswith("playlist repeat"):
             # a client such as a WiiM sends the mode it wants as its LMS number; a button,
             # or a request without a number, cycles through the modes
@@ -590,6 +619,24 @@ class SqueezelitePlayer(PlayerProtocol):
                 "Failed to handle the play or pause button of %s: %s", self.display_name, err
             )
 
+    def _firmware_hint(self) -> list[ConfigEntry]:
+        """Return the note on the device's firmware: a Radio or Touch is pointed to the community firmware."""
+        capabilities = getattr(self.client, "_capabilities", None) or {}
+        if capabilities.get("Model") not in COMMUNITY_FIRMWARE_MODELS:
+            return []
+        version = str(capabilities.get("Firmware") or "")
+        major = version.split(".", 1)[0]
+        community = major.isdigit() and int(major) >= COMMUNITY_FIRMWARE_FIRST_MAJOR
+        key = "community_firmware_installed" if community else "community_firmware_recommended"
+        return [
+            ConfigEntry(
+                key=key,
+                type=ConfigEntryType.LABEL,
+                translation_params=[version or "?"],
+                required=False,
+            )
+        ]
+
     def _active_queue(self) -> PlayerQueue | None:
         """Return the queue the player plays and its buttons act on."""
         if self.player is None:
@@ -622,7 +669,7 @@ class SqueezelitePlayer(PlayerProtocol):
     async def _set_preset_items(self) -> None:
         """Set the presets for a player."""
         preset_items: list[SlimPreset] = []
-        for preset_index in range(1, 11):
+        for preset_index in range(1, self.preset_count + 1):
             if preset_conf := self.mass.config.get_protocol_value(
                 self.protocol_id, f"preset_{preset_index}"
             ):
@@ -656,7 +703,11 @@ class SqueezelitePlayer(PlayerProtocol):
                         )
                     )
             else:
-                break
+                # a preset that is not set keeps its place (with no uri), so the presets after it
+                # stay on their own buttons
+                preset_items.append(SlimPreset(uri="", text="", icon=""))
+        while preset_items and not preset_items[-1].uri:
+            preset_items.pop()
         self.client.presets = preset_items
 
     async def _set_display(self) -> None:

@@ -265,13 +265,14 @@ def test_the_alarm_clock_menu_lists_the_switch_each_alarm_and_add() -> None:
     assert ac.settings_menu(_book_with(enabled=False))["item_loop"][0]["selectedIndex"] == 1
 
 
-def test_the_screen_of_an_alarm_has_on_off_time_days_repeat_and_remove() -> None:
+def test_the_screen_of_an_alarm_has_on_off_time_days_sound_repeat_and_remove() -> None:
     """Each row acts on this alarm's id."""
     rows = ac.update_menu(ac.Alarm("a1", 45120, "1111111", True, False))["item_loop"]
     assert [row["text"] for row in rows] == [
         "Enabled",
         "Set Time",
         "Choose Days",
+        "Alarm Sound: First Preset",
         "Repeat Alarm",
         "One Time Alarm",
         "Remove Alarm",
@@ -283,9 +284,14 @@ def test_the_screen_of_an_alarm_has_on_off_time_days_repeat_and_remove() -> None
     assert rows[1]["actions"]["do"]["params"] == {"id": "a1", "time": "__TAGGEDINPUT__"}
     assert rows[1]["nextWindow"] == "parent"
     assert rows[2]["actions"]["go"]["cmd"] == ["jiveupdatealarmdays"]
-    assert (rows[3]["radio"], rows[4]["radio"]) == (0, 1)
-    assert rows[4]["actions"]["do"]["params"] == {"id": "a1", "repeat": 0}
-    cancel, remove = rows[5]["item_loop"]
+    assert rows[3]["actions"]["go"] == {
+        "player": 0,
+        "cmd": ["jiveupdatealarm"],
+        "params": {"id": "a1", "sound": 1},
+    }
+    assert (rows[4]["radio"], rows[5]["radio"]) == (0, 1)
+    assert rows[5]["actions"]["do"]["params"] == {"id": "a1", "repeat": 0}
+    cancel, remove = rows[6]["item_loop"]
     assert cancel["actions"]["go"]["cmd"] == ["jiveblankcommand"]
     assert remove["actions"]["go"]["cmd"] == ["alarm", "delete"]
     assert remove["actions"]["go"]["params"] == {"id": "a1"}
@@ -558,3 +564,153 @@ def test_an_alarm_is_found_by_an_id_the_parser_turned_into_a_number(
     assert book.get(named).time == 5400
     ac.alarm_command(book, ["delete"], {"id": named}, NOW)
     assert [alarm.id for alarm in book.alarms] == ["other"]
+
+
+def test_the_sound_row_names_the_sound_of_the_alarm() -> None:
+    """The first preset, the device's tone, a sound of Sounds & Effects, or what was set from elsewhere."""
+    alarm = ac.Alarm("a1", 1)
+    texts = [
+        ac.update_menu(alarm, sound)["item_loop"][3]["text"]
+        for sound in ("", ac.BUILTIN_SOUND, "loop://natural/river.mp3", "library://playlist/3")
+    ]
+    assert texts == [
+        "Alarm Sound: First Preset",
+        "Alarm Sound: Built-in Alarm Tone",
+        "Alarm Sound: River",
+        "Alarm Sound: library://playlist/3",
+    ]
+
+
+def test_the_sound_screen_offers_the_preset_the_device_tone_and_the_categories() -> None:
+    """The current choice is ticked; a category opens its sounds."""
+    rows = ac.sound_menu(ac.Alarm("a1", 1), ac.BUILTIN_SOUND)["item_loop"]
+    assert [row["text"] for row in rows] == [
+        "First Preset",
+        "Built-in Alarm Tone",
+        "Alarm Sounds",
+        "Musical Sounds",
+        "Natural Sounds",
+        "Sound Effects",
+    ]
+    assert (rows[0]["radio"], rows[1]["radio"]) == (0, 1)
+    # "0" is the first preset, as on Lyrion: an empty tagged value would not reach the server
+    assert rows[0]["actions"]["do"]["params"] == {"id": "a1", "url": "0"}
+    assert rows[2]["actions"]["go"]["params"] == {"id": "a1", "sound": 1, "category": "alarms"}
+
+
+def test_a_category_lists_its_sounds_with_the_chosen_one_ticked() -> None:
+    """Choosing a sound stores it as the alarm's url, as Lyrion names it."""
+    rows = ac.sound_menu(ac.Alarm("a1", 1), "loop://alarm/ringtone.mp3", "alarms")["item_loop"]
+    ringtone = next(row for row in rows if row["text"] == "Ringtone")
+    assert ringtone["radio"] == 1
+    assert ringtone["actions"]["do"]["params"] == {"id": "a1", "url": "loop://alarm/ringtone.mp3"}
+    # Play on the row previews it once, as the device asks with a "preview" action
+    assert ringtone["actions"]["preview"] == {
+        "player": 0,
+        "cmd": ["masounds", "play"],
+        "params": {"path": "alarm/ringtone.mp3", "once": 1},
+    }
+    assert sum(row["radio"] for row in rows) == 1
+
+
+def test_the_url_of_an_alarm_command_sets_its_sound_and_the_query_reports_it() -> None:
+    """Home Assistant's Squeezebox integration sets and reads the sound as the alarm's url."""
+    book = ac.AlarmBook()
+    now = dt.datetime(2026, 10, 14, 6, 0, tzinfo=zoneinfo.ZoneInfo("UTC"))
+    alarm_id = ac.alarm_command(
+        book, ["add"], {"time": 3600, "url": "loop://natural/river.mp3"}, now
+    )["id"]
+    assert ac.alarms_query(book)["alarms_loop"][0]["url"] == "loop://natural/river.mp3"
+    ac.alarm_command(book, ["update"], {"id": alarm_id, "url": "0"}, now)
+    assert book.sound_of(alarm_id) == ""
+    ac.alarm_command(book, ["update"], {"id": alarm_id, "url": ac.BUILTIN_SOUND}, now)
+    assert book.sound_of(alarm_id) == ac.BUILTIN_SOUND
+
+
+def test_sounds_are_stored_apart_from_the_alarms() -> None:
+    """Alarms stored without sounds load, and the sounds stay out of each alarm's own fields."""
+    store: dict[tuple[str, str], Any] = {}
+    mass = MagicMock()
+    mass.config.get_protocol_value.side_effect = lambda pid, key, default=None: store.get(
+        (pid, key), default
+    )
+    mass.config.set_protocol_value.side_effect = lambda pid, key, value: store.__setitem__(
+        (pid, key), value
+    )
+    store[("p1", ac.CONF_ALARMS)] = json.dumps(
+        {"enabled": True, "alarms": [{"id": "a1", "time": 60}]}
+    )
+    book = ac.AlarmBook.load(mass, "p1")
+    assert book.sound_of("a1") == ""
+    book.set_sound("a1", "loop://alarm/ringtone.mp3")
+    book.save(mass, "p1")
+    data = json.loads(store[("p1", ac.CONF_ALARMS)])
+    assert data["sounds"] == {"a1": "loop://alarm/ringtone.mp3"}
+    assert "url" not in data["alarms"][0]
+    assert ac.AlarmBook.load(mass, "p1").sound_of("a1") == "loop://alarm/ringtone.mp3"
+    # the sound of a removed alarm is not stored
+    book.alarms = []
+    book.save(mass, "p1")
+    assert json.loads(store[("p1", ac.CONF_ALARMS)])["sounds"] == {}
+
+
+def _ringing_handler(sound: str, preset: str | None = "library://radio/7") -> Any:
+    """Return a radio whose alarm a1, set to the given sound, is going off."""
+    alarms = json.dumps(
+        {"enabled": True, "alarms": [{"id": "a1", "time": 60}], "sounds": {"a1": sound}}
+    )
+    handler = _sounding_handler(preset)
+    handler.mass.config.get_protocol_value.side_effect = lambda _pid, key, default=None: (
+        alarms if key == ac.CONF_ALARMS else (preset if key == ac.ALARM_PRESET_KEY else default)
+    )
+    handler._alarm_ringer = SimpleNamespace(ring_of=lambda _id: SimpleNamespace(alarm_id="a1"))
+    client = SimpleNamespace(play_url=AsyncMock())
+    handler.provider.slimproto = SimpleNamespace(
+        get_player=lambda _id: client,
+        ip_address="192.168.0.5",
+        cli=SimpleNamespace(cli_port_json=9000),
+    )
+    return handler
+
+
+async def test_an_alarm_set_to_a_sound_plays_it_in_a_loop() -> None:
+    """The device plays the sound from the server's web port, at the alarm volume."""
+    handler = _ringing_handler("loop://natural/river.mp3")
+    await bl.BrowseLibraryHandler._alarm_sound_start(handler, "p1")
+    client = handler.provider.slimproto.get_player("p1")
+    client.play_url.assert_awaited_once()
+    assert client.play_url.await_args.args[0] == (
+        "http://192.168.0.5:9000/plugins/sounds/audio/natural/river.mp3"
+    )
+    handler.mass.players.cmd_volume_set.assert_awaited_once_with("p1", ac.ALARM_VOLUME)
+    handler.mass.player_queues.play_media.assert_not_called()
+    # stopping it works as for any alarm sound (the first stop is the queue's, before the sound)
+    await bl.BrowseLibraryHandler._alarm_sound_stop(handler, "p1")
+    assert handler.mass.players.cmd_stop.await_count == 2
+
+
+async def test_an_alarm_set_to_the_device_tone_plays_nothing() -> None:
+    """The device rings its own tone when no stream starts."""
+    handler = _ringing_handler(ac.BUILTIN_SOUND)
+    await bl.BrowseLibraryHandler._alarm_sound_start(handler, "p1")
+    handler.mass.players.cmd_power.assert_not_called()
+    handler.mass.player_queues.play_media.assert_not_called()
+    handler.provider.slimproto.get_player("p1").play_url.assert_not_called()
+
+
+async def test_an_alarm_set_to_a_uri_plays_it_through_the_queue() -> None:
+    """A playlist or station set from Home Assistant plays as the first preset would."""
+    handler = _ringing_handler("library://playlist/3")
+    await bl.BrowseLibraryHandler._alarm_sound_start(handler, "p1")
+    handler.mass.player_queues.play_media.assert_awaited_once_with("p1", "library://playlist/3")
+
+
+async def test_the_sound_screen_of_an_alarm_is_answered() -> None:
+    """With "sound" the alarm's screen is the choice of its sound, and with a category the sounds of one."""
+    alarms = json.dumps({"enabled": True, "alarms": [{"id": "a1", "time": 60}]})
+    radio = _handler("baby", {("p1", ac.CONF_ALARMS): alarms})
+    first = await radio(_command("jiveupdatealarm", id="a1", sound=1))
+    assert first["item_loop"][0]["text"] == "First Preset"
+    assert first["item_loop"][0]["radio"] == 1
+    natural = await radio(_command("jiveupdatealarm", id="a1", sound=1, category="natural"))
+    assert "River" in [row["text"] for row in natural["item_loop"]]

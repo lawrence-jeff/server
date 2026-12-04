@@ -10,6 +10,7 @@ import pytest
 
 from music_assistant.providers.squeezelite import browselibrary as bl
 from music_assistant.providers.squeezelite import browseuser, haextras
+from music_assistant.providers.squeezelite.constants import TRACK_SELECT_KWARG
 
 
 def _item(name: str, item_id: int = 1, **extra: Any) -> SimpleNamespace:
@@ -210,7 +211,7 @@ async def test_the_flat_track_list_shows_title_and_artist() -> None:
     assert row["text"] == "Song\nBand"
     assert row["icon-id"] == "42"
     assert row["commonParams"] == {"track_id": "9"}
-    # presets are set from Music Assistant's player settings, so rows carry no data for saving one
+    # the actions of the preset buttons are added by the dispatcher (see with_preset_actions)
     assert "presetParams" not in row
     assert not any(name.startswith("set-preset") for name in page["base"]["actions"])
     assert page["window"] == {"windowStyle": "icon_list"}
@@ -426,7 +427,8 @@ def test_the_home_menu_has_now_playing_my_music_and_the_alarm_entry() -> None:
     modes = {
         item["actions"]["go"]["params"]["mode"]
         for item in menu["item_loop"]
-        if item.get("node") == "myMusic" and "actions" in item
+        if item.get("node") == "myMusic"
+        and item.get("actions", {}).get("go", {}).get("cmd") == ["browselibrary", "items"]
     }
     assert modes == {
         "artists",
@@ -604,7 +606,13 @@ async def test_the_menu_command_adds_the_presets_and_the_ha_extras_entry(
     menu = await handler(_command("menu", 0, 100))
     ids = [item["id"] for item in menu["item_loop"]]
     assert ids[0] == "appletNowPlaying"
-    assert ids[-4:] == ["preset1", "haextras", "settingsBrowseUser", "settingsBrowseUserHelp"]
+    assert ids[-5:] == [
+        "myMusicPresets",
+        "preset1",
+        "haextras",
+        "settingsBrowseUser",
+        "settingsBrowseUserHelp",
+    ]
     assert menu["count"] == len(ids)
     handler.provider.slimproto.cli._handle_menu.assert_awaited_once_with("p1")
 
@@ -730,7 +738,8 @@ def test_the_tracks_template_loads_the_album_only_with_an_album_context() -> Non
     assert in_album["itemsParams"] == "playallParams"
     assert in_album["params"]["cmd"] == "load"
     assert in_album["nextWindow"] == "nowPlaying"
-    elsewhere = bl.tracks_base_actions({})["go"]
+    # with the player set to add (the behaviour before the setting), a tap elsewhere adds the song
+    elsewhere = bl.tracks_base_actions({TRACK_SELECT_KWARG: "add"})["go"]
     assert elsewhere["itemsParams"] == "commonParams"
     assert elsewhere["params"]["cmd"] == "add"
     assert elsewhere["nextWindow"] == "refresh"
@@ -759,3 +768,172 @@ async def test_an_anonymous_player_with_no_favorites_of_any_type_gets_only_the_h
     with browseuser.acting_as(SimpleNamespace(user_id="2")):  # type: ignore[arg-type]
         as_user = await handler._browse_library(_browse(0, 10, mode="favorites"))
     assert as_user["count"] == 8  # a user keeps the full menu, even with nothing favorited yet
+
+
+def test_the_play_button_on_a_track_outside_an_album_plays_it_now() -> None:
+    """As on LMS, Play starts the track, also where a tap adds it to the queue."""
+    play = bl.tracks_base_actions({TRACK_SELECT_KWARG: "add"})["play"]
+    assert play["cmd"] == ["playlistcontrol"]
+    assert play["itemsParams"] == "commonParams"
+    assert play["params"]["cmd"] == "load"
+    assert play["nextWindow"] == "nowPlaying"
+    # inside an album Play already loads the album from that song
+    assert bl.tracks_base_actions({"album_id": "4"})["play"]["itemsParams"] == "playallParams"
+
+
+def test_a_playable_list_gets_the_actions_of_the_preset_buttons() -> None:
+    """A held preset button saves the row's item: the base actions name it by commonParams."""
+    page = {"base": {"actions": bl.tracks_base_actions({})}, "item_loop": []}
+    bl.with_preset_actions(page)
+    actions = page["base"]["actions"]
+    assert actions["set-preset-1"] == {
+        "player": 0,
+        "cmd": ["jivefavorites", "set_preset"],
+        "itemsParams": "commonParams",
+        "params": {"key": 1},
+    }
+    # the tenth preset is key 0, as on LMS
+    assert actions["set-preset-0"]["params"] == {"key": 0}
+
+
+def test_rows_with_their_own_actions_get_preset_actions_with_their_item() -> None:
+    """Search All rows carry their own actions, so the item goes into the params."""
+    row = {
+        "commonParams": {"uri": "library://radio/7"},
+        "actions": {"play": {"cmd": ["playlistcontrol"], "params": {"cmd": "load"}}},
+    }
+    page = bl.with_preset_actions({"item_loop": [row]})
+    assert page["item_loop"][0]["actions"]["set-preset-3"]["params"] == {
+        "uri": "library://radio/7",
+        "key": 3,
+    }
+
+
+def test_a_menu_of_categories_gets_no_preset_actions() -> None:
+    """Only rows that play an item can be saved as a preset."""
+    page = bl._search_category_menu("x")
+    bl.with_preset_actions(page)
+    assert not any(
+        name.startswith("set-preset") for row in page["item_loop"] for name in row["actions"]
+    )
+
+
+async def test_browselibrary_answers_carry_the_preset_actions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The dispatcher adds them to every list it answers."""
+    monkeypatch.setattr(haextras, "handle", AsyncMock(return_value=None))
+    handler = _dispatch_handler()
+    handler._browse_library = AsyncMock(
+        return_value={"base": {"actions": bl.tracks_base_actions({})}, "item_loop": []}
+    )
+    page = await handler(_command("browselibrary", "items", 0, 10, mode="tracks"))
+    assert "set-preset-1" in page["base"]["actions"]
+
+
+async def test_a_preset_that_is_not_set_has_no_menu_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty preset only keeps the place of the ones after it."""
+    monkeypatch.setattr(haextras, "menu_items", AsyncMock(return_value=[]))
+    handler = _dispatch_handler()
+    handler.provider.slimproto.cli._handle_menu = AsyncMock(
+        return_value={
+            "item_loop": [{"id": "preset_1", "text": ""}, {"id": "preset_2", "text": "Radio"}]
+        }
+    )
+    menu = await handler(_command("menu", 0, 100))
+    ids = [item["id"] for item in menu["item_loop"]]
+    assert "preset_1" not in ids
+    assert "preset_2" in ids
+    assert menu["count"] == len(ids)
+
+
+def test_the_presets_are_a_node_at_the_end_of_my_music() -> None:
+    """Not the first entries of My Music, as aioslimproto's weight 35 would put them."""
+    rows = bl.presets_node([{"id": "preset_1", "text": "Radio", "node": "myMusic", "weight": 35}])
+    node, preset = rows
+    assert node["id"] == "myMusicPresets"
+    assert node["node"] == "myMusic"
+    assert node["isANode"] == 1
+    weights = [i["weight"] for i in bl.get_menu()["item_loop"] if i.get("node") == "myMusic"]
+    assert node["weight"] > max(weights)
+    assert preset["node"] == "myMusicPresets"
+    assert preset["text"] == "Radio"
+
+
+def test_without_presets_there_is_no_presets_node() -> None:
+    """An empty node is not shown."""
+    assert bl.presets_node([]) == []
+    assert bl.presets_node([{"id": "preset_1", "text": ""}]) == []
+
+
+def test_sounds_and_effects_is_an_app_as_on_lyrion() -> None:
+    """The device lists an app under My Apps, as it does Lyrion's Sounds & Effects plugin."""
+    sounds_item = next(i for i in bl.get_menu()["item_loop"] if i["id"] == "sounds")
+    assert sounds_item["isApp"] == 1
+    assert sounds_item["node"] == "home"
+    assert sounds_item["actions"]["go"]["cmd"] == ["masounds", "items"]
+
+
+async def test_the_presets_aioslimproto_pushes_are_in_the_presets_node() -> None:
+    """Aioslimproto pushes its preset menu when the presets change; it must not put them first again."""
+    raw = {"item_loop": [{"id": "preset_1", "text": "Radio", "node": "myMusic", "weight": 35}]}
+    cli = SimpleNamespace(_handle_menu=AsyncMock(return_value=raw))
+    bl.group_presets(cli)
+    menu = await cli._handle_menu("p1")
+    assert [(row["id"], row["node"]) for row in menu["item_loop"]] == [
+        ("myMusicPresets", "myMusic"),
+        ("preset_1", "myMusicPresets"),
+    ]
+    assert menu["count"] == 2
+    # the home menu takes these rows again: still one Presets node
+    assert [row["id"] for row in bl.presets_node(menu["item_loop"])] == [
+        "myMusicPresets",
+        "preset_1",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("select", "kwargs", "cmd", "items_params"),
+    [
+        # as Lyrion: the track and the ones after it in its album, playlist or podcast
+        ("play_all", {"album_id": "4"}, "load", "playallParams"),
+        ("play_all", {"playlist_id": "7"}, "load", "playallParams"),
+        ("play_all", {"podcast_id": "3"}, "load", "playallParams"),
+        # search results and all tracks: there is no list after the track, so only it plays
+        ("play_all", {"search": "x"}, "load", "commonParams"),
+        ("play_all", {}, "load", "commonParams"),
+        # only the track, also in an album
+        ("play", {"album_id": "4"}, "load", "commonParams"),
+        ("play", {"playlist_id": "7"}, "load", "commonParams"),
+        # added to the queue, except in an album, as before the setting
+        ("add", {"playlist_id": "7"}, "add", "commonParams"),
+        ("add", {"album_id": "4"}, "load", "playallParams"),
+    ],
+)
+def test_a_tap_on_a_track_follows_the_player_setting(
+    select: str, kwargs: dict[str, Any], cmd: str, items_params: str
+) -> None:
+    """The player setting When selecting a track decides what a tap does."""
+    go = bl.tracks_base_actions({**kwargs, TRACK_SELECT_KWARG: select})["go"]
+    assert (go["params"]["cmd"], go["itemsParams"]) == (cmd, items_params)
+    # playing goes to Now Playing; adding stays on the list
+    assert go["nextWindow"] == ("refresh" if cmd == "add" else "nowPlaying")
+
+
+def test_a_tap_plays_like_lyrion_when_the_player_has_no_setting() -> None:
+    """Without the setting a tap in a playlist plays it from the track, as Lyrion's default."""
+    go = bl.tracks_base_actions({"playlist_id": "7"})["go"]
+    assert (go["params"]["cmd"], go["itemsParams"]) == ("load", "playallParams")
+
+
+async def test_the_rows_of_a_playlist_carry_their_position_for_playing_from_there() -> None:
+    """PlayallParams names the row's position, which loads the playlist from it."""
+    tracks = AsyncMock(return_value=[_item("A", 1), _item("B", 2)])
+    playlists = SimpleNamespace(tracks=tracks)
+    page = await bl.get_playlist_tracks(_mass(playlists=playlists), "7", {"playlist_id": "7"})
+    assert [row["playallParams"] for row in page["item_loop"]] == [
+        {"play_index": 0},
+        {"play_index": 1},
+    ]

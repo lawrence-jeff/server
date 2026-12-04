@@ -41,6 +41,21 @@
     },
     "troubleshoot_out_of_sync": {
       "label": "Shift when this player plays, in milliseconds. A positive value makes it play earlier, a negative value later. A player connected to a TV, AV receiver or amplifier usually plays behind the rest: set the delay of that device, such as 100, and adjust it until the player plays in sync."
+    },
+    "track_select": {
+      "label": "When selecting a track",
+      "description": "What a tap on a track in a list does on the device. As Lyrion's \"Play Other Songs In Album\": play it and the tracks after it in its album, playlist or podcast (in search results and the list of all tracks, only the track), play only the track, or add it to the queue (an album still plays from the track). The Play button always plays.",
+      "options": {
+        "play_all": "Play it and the tracks after it",
+        "play": "Play only this track",
+        "add": "Add it to the queue"
+      }
+    },
+    "community_firmware_recommended": {
+      "label": "Firmware {0}: Logitech's last firmware. The community firmware by Ralph Irving is recommended (it fixes Wi-Fi drops and other bugs, and keeps the device up to date). Music Assistant does not install firmware: update once through Lyrion Music Server and its Community Firmware plugin, as the Lyrion forum describes in \"How (and why) to install the community firmware, step by step\", then come back."
+    },
+    "community_firmware_installed": {
+      "label": "Firmware {0}: the community firmware by Ralph Irving. Newer builds are listed in its changelog (ralph_irving.gitlab.io/lms-community-firmware); they are installed through Lyrion Music Server and its Community Firmware plugin."
     }
   },
   "manifest": {

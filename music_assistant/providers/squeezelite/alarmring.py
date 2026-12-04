@@ -62,6 +62,7 @@ class AlarmRinger:
         on_change: Callable[[str], Awaitable[None]],
         sound_start: Callable[[str], Awaitable[None]] | None = None,
         sound_stop: Callable[[str], Awaitable[None]] | None = None,
+        sound_keep: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         """
         Initialize the ringer.
@@ -71,12 +72,15 @@ class AlarmRinger:
         :param on_change: Called with a player's id when the alarm state it reports has changed.
         :param sound_start: Called with a player's id when its alarm becomes active, to start a sound.
         :param sound_stop: Called with a player's id when its alarm stops being active, to stop the sound.
+        :param sound_keep: Called with a player's id instead of sound_stop when the device turned its alarm off
+            and asked for what plays to go on (continueAudio, the alarm popup's Dismiss and Back).
         """
         self.mass = mass
         self._alarm_players = alarm_players
         self._on_change = on_change
         self._sound_start = sound_start
         self._sound_stop = sound_stop
+        self._sound_keep = sound_keep
         self._rings: dict[str, Ring] = {}
         self._checked = time.time()
         self._task: asyncio.Task[None] | None = None
@@ -103,9 +107,11 @@ class AlarmRinger:
         Handle the jivealarm message a device sends when its alarm is turned off or snoozed.
 
         :param player_id: The device.
-        :param kwargs: The tagged arguments of the message: stop:1 or snooze:1.
+        :param kwargs: The tagged arguments of the message: stop:1 (with continueAudio:1 when what plays
+            goes on) or snooze:1.
         """
         ring = self._rings.get(player_id)
+        keep_playing = str(kwargs.get("continueAudio", "0")) not in ("0", "")
         if kwargs.get("stop") is not None:
             if ring is not None and 0 <= time.time() - ring.since < EARLY_STOP_SECONDS:
                 return
@@ -117,7 +123,7 @@ class AlarmRinger:
         else:
             return
         await self._on_change(player_id)
-        await self._sound(self._sound_stop, player_id)
+        await self._sound(self._sound_keep if keep_playing else self._sound_stop, player_id)
 
     async def tick(self, now: float) -> None:
         """

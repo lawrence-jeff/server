@@ -332,3 +332,32 @@ async def test_a_snoozed_alarm_that_is_still_set_rings_again(
     book.save(ringer.mass, "p1")
     await ringer.tick(DUE + 10 + ac.SNOOZE_SECONDS)
     assert ringer.ring_of("p1").state == "active"
+
+
+async def test_a_dismissed_alarm_ends_and_lets_the_sound_play_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """stop:1 continueAudio:1 (the popup's Dismiss or Back) ends the alarm without stopping what plays."""
+    start, stop, keep = AsyncMock(), AsyncMock(), AsyncMock()
+    ringer, _on_change, clock = _setup(monkeypatch, [_alarm()], sound=(start, stop))
+    ringer._sound_keep = keep
+    await ringer.tick(BEFORE)
+    await ringer.tick(DUE)
+    clock[0] = DUE + 20
+    await ringer.on_device_message("p1", {"stop": "1", "continueAudio": "1"})
+    assert ringer.ring_of("p1") is None
+    keep.assert_awaited_once_with("p1")
+    stop.assert_not_awaited()
+
+
+async def test_a_plain_stop_still_stops_the_sound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without continueAudio the alarm sound is stopped, as before."""
+    start, stop, keep = AsyncMock(), AsyncMock(), AsyncMock()
+    ringer, _on_change, clock = _setup(monkeypatch, [_alarm()], sound=(start, stop))
+    ringer._sound_keep = keep
+    await ringer.tick(BEFORE)
+    await ringer.tick(DUE)
+    clock[0] = DUE + 20
+    await ringer.on_device_message("p1", {"stop": "1", "continueAudio": "0"})
+    stop.assert_awaited_once_with("p1")
+    keep.assert_not_awaited()

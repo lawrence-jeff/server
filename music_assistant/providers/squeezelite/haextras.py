@@ -148,7 +148,9 @@ async def menu_items(mass: MusicAssistant, player_id: str) -> list[dict[str, Any
         return []
     return [
         {
-            "node": "settings",
+            # an app (isApp), which the device lists under My Apps, as Sounds & Effects
+            "node": "home",
+            "isApp": 1,
             "id": "settingsHaExtras",
             "text": "HA Extras",
             "homeMenuText": "HA Extras",
