@@ -2,8 +2,8 @@
 JiveLite command handler for browsing and queueing Music Assistant's library.
 
 Commands handled (anything else raises NotImplementedError, so aioslimproto's built-ins take over):
-  - menu: the home menu, a Now Playing shortcut and a "My Music" node (the player's presets, then
-    Favorites, Artists, Albums, Tracks, Playlists, Audiobooks, Podcasts, Radio, Search).
+  - menu: the home menu, a Now Playing shortcut and a "My Music" node (Favorites,
+    Artists, Albums, Tracks, Playlists, Audiobooks, Podcasts, Radio, Search).
   - browselibrary: the listings behind each node, plus search and favorites (favorite_only is
     threaded through the same listings).
   - playlistcontrol: play, add, play next and the "replace queue" variants for a track, a
@@ -56,7 +56,23 @@ from music_assistant_models.errors import MediaNotFoundError, MusicAssistantErro
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers import datetime as mass_datetime
 
-from . import alarmclock, alarmring, applets, browseuser, devicestatus, haextras  # HA-EXTRAS
+from . import (
+    alarmclock,
+    alarmring,
+    applets,
+    browseuser,
+    devicestatus,
+    haextras,
+    sounds,
+)  # HA-EXTRAS
+from .constants import (
+    CONF_TRACK_SELECT,
+    DEVICE_PRESET_LIMIT,
+    QUEUE_IDLE_KWARG,
+    TRACK_SELECT_ADD,
+    TRACK_SELECT_KWARG,
+    TRACK_SELECT_PLAY,
+)
 
 if TYPE_CHECKING:
     from aioslimproto import SlimServer
@@ -177,6 +193,60 @@ def _standalone_actions(base_actions: dict[str, Any], item: dict[str, Any]) -> d
             new_action["params"] = {**new_action.get("params", {}), **item[params_field]}
         result[key] = new_action
     return result
+
+
+# The list actions of the preset buttons and the key each sends; key 0 is the tenth preset, as on LMS
+PRESET_ACTIONS = tuple((f"set-preset-{key}", key) for key in range(10))
+# How a row names a library item, in the order the preset of a held button is looked for
+PRESET_ITEM_KEYS = (
+    ("track_id", "track"),
+    ("album_id", "album"),
+    ("playlist_id", "playlist"),
+    ("podcast_id", "podcast"),
+    ("artist_id", "artist"),
+)
+
+
+def with_preset_actions(page: Any) -> Any:
+    """
+    Add the actions a held preset button runs to the playable rows of a list, as LMS does.
+
+    The device then saves the row's item as that preset (jivefavorites set_preset).
+
+    :param page: A browse response; its base actions and its rows' own actions are extended. Anything
+        that is not a dict is returned as it is.
+    """
+    if not isinstance(page, dict):
+        return page
+    base_actions = (page.get("base") or {}).get("actions")
+    if base_actions and _is_playable(base_actions):
+        for name, key in PRESET_ACTIONS:
+            base_actions[name] = {
+                "player": 0,
+                "cmd": ["jivefavorites", "set_preset"],
+                "itemsParams": "commonParams",
+                "params": {"key": key},
+            }
+    for item in page.get("item_loop") or []:
+        actions = item.get("actions")
+        common = item.get("commonParams")
+        if item.get("unavailable") and actions is not None:
+            # an "(offline)" row would otherwise take the list's base actions and be saved anyway
+            for name, _key in PRESET_ACTIONS:
+                actions[name] = _no_op()
+        elif actions and common and _is_playable(actions):
+            for name, key in PRESET_ACTIONS:
+                actions[name] = {
+                    "player": 0,
+                    "cmd": ["jivefavorites", "set_preset"],
+                    "params": {**common, "key": key},
+                }
+    return page
+
+
+def _is_playable(actions: dict[str, Any]) -> bool:
+    """Return whether the actions of a row play an item (and not, for example, open a menu)."""
+    return (actions.get("play") or {}).get("cmd") == ["playlistcontrol"]
 
 
 def _text_list_menu(item_loop: list[dict[str, Any]]) -> dict[str, Any]:
@@ -319,56 +389,52 @@ def podcasts_base_actions(kwargs: dict[str, Any]) -> dict[str, Any]:
     return actions
 
 
-def tracks_base_actions(
-    kwargs: dict[str, Any], index: int | None = 0, quantity: int | None = None
-) -> dict[str, Any]:
+def tracks_base_actions(kwargs: dict[str, Any]) -> dict[str, Any]:
     """Return base.actions for a tracks item_loop."""
     ctx = _context(kwargs)
     common = {**ctx, "sort": "albumtrack"}
     # The "load whole album from play_index" action needs an album_id in context. The other track
     # listings identify rows by track_id/uri, where a bare play_index would carry no identity.
     has_album_context = "album_id" in ctx
-    if has_album_context:
-        go_action = {
-            "player": 0,
-            "cmd": ["playlistcontrol"],
-            "itemsParams": "playallParams",
-            "nextWindow": "nowPlaying",
-            "params": {**common, "cmd": "load"},
-        }
-    else:
-        # A tap on a track with no album context (root Tracks, playlist tracks, podcast episodes)
-        # always adds to the queue: it never interrupts playback or shows a menu, and
-        # _handle_playlistcontrol starts playback if the queue was idle. "nextWindow": "refresh"
-        # keeps the client on the list; without it the client opens a bare screen with just the song
-        # title.
-        go_action = {
-            "player": 0,
-            "cmd": ["playlistcontrol"],
-            "itemsParams": "commonParams",
-            "nextWindow": "refresh",
-            "params": {**ctx, "cmd": "add"},
-        }
-    # _index/_quantity mirror this listing's pagination. The rest comes from the original kwargs, so
-    # playlist/podcast/search listings keep their container id or filter; "performance" is passed
-    # only when present.
-    play_control_params: dict[str, Any] = {
-        **ctx,
-        "mode": "tracks",
-        "_index": str(index or 0),
-        **({"_quantity": str(quantity)} if quantity is not None else {}),
-        **{
-            k: (str(kwargs[k]) if k in ("playlist_id", "podcast_id") else kwargs[k])
-            for k in ("performance", "playlist_id", "podcast_id", "search", "favorite_only")
-            if k in kwargs
-        },
+    play_from_here = {
+        "player": 0,
+        "cmd": ["playlistcontrol"],
+        "itemsParams": "playallParams",
+        "nextWindow": "nowPlaying",
+        "params": {**common, "cmd": "load"},
     }
+    # Adding never interrupts playback or shows a menu, and _handle_playlistcontrol starts
+    # playback if the queue was idle; the client then goes to Now Playing, as when a tap plays.
+    # Otherwise "nextWindow": "refresh" keeps the client on the list; without it the client opens a
+    # bare screen with just the song title.
+    add_one = {
+        "player": 0,
+        "cmd": ["playlistcontrol"],
+        "itemsParams": "commonParams",
+        "nextWindow": "nowPlaying" if kwargs.get(QUEUE_IDLE_KWARG) else "refresh",
+        "params": {**ctx, "cmd": "add"},
+    }
+    play_one = {**add_one, "nextWindow": "nowPlaying", "params": {**ctx, "cmd": "load"}}
+    # A tap follows the player's setting (CONF_TRACK_SELECT); a list of search results or of all
+    # tracks has nothing after the track to play, and the album is always played from the track
+    # when tapping adds. An episode plays on its own: a podcast lists the newest first, and its
+    # whole list would be queued. Holding a track shows every option (_handle_trackinfo).
+    select = kwargs.get(TRACK_SELECT_KWARG, TRACK_SELECT_ADD)
+    if select == TRACK_SELECT_PLAY:
+        go_action = play_one
+    elif select == TRACK_SELECT_ADD:
+        go_action = play_from_here if has_album_context else add_one
+    elif has_album_context or "playlist_id" in ctx:
+        go_action = play_from_here
+    else:
+        go_action = play_one
     return {
         # playallParams: tapping a track inside an album loads the whole album from that position
         # (playlistcontrol album_id cmd:load play_index sort:albumtrack, no track_id). Only used
         # with an album context.
         "go": go_action,
-        "play": go_action,
+        # the Play button plays the track now, as on LMS, also where a tap adds it
+        "play": play_one if go_action is add_one else go_action,
         "add": {
             "player": 0,
             "cmd": ["playlistcontrol"],
@@ -380,18 +446,6 @@ def tracks_base_actions(
             "cmd": ["playlistcontrol"],
             "itemsParams": "commonParams",
             "params": {"menu": ctx.get("menu", 1), "cmd": "insert"},
-        },
-        # playControl: a row with goAction "playControl" makes the client swap its "go" for this
-        # action, which re-issues the listing request with playControlParams merged in;
-        # _handle_browselibrary then answers with the track menu. "window": {"isContextMenu": 1} is
-        # required because the client decides whether to open a menu window from the action
-        # definition, not from the response.
-        "playControl": {
-            "player": 0,
-            "cmd": ["browselibrary", "items"],
-            "itemsParams": "playControlParams",
-            "window": {"isContextMenu": 1},
-            "params": play_control_params,
         },
         "more": {
             "player": 0,
@@ -406,24 +460,6 @@ def tracks_base_actions(
 # -- Long-press and play-control menus -------------------------------------------------------------
 
 
-def _play_control_row(
-    style: str, text: str, next_window: str, params: dict[str, Any]
-) -> dict[str, Any]:
-    """Return a row of the "playControl" menu: a playlistcontrol action with its own params."""
-    return {
-        "style": style,
-        "text": text,
-        "actions": {
-            "go": {
-                "player": 0,
-                "cmd": ["playlistcontrol"],
-                "nextWindow": next_window,
-                "params": params,
-            }
-        },
-    }
-
-
 # Music Assistant's long-press options: label and the playlistcontrol cmd each one sends.
 _QUEUE_OPTIONS = (
     ("Play Now (keep queue)", "load"),
@@ -431,6 +467,13 @@ _QUEUE_OPTIONS = (
     ("Add to the queue", "add"),
     ("Play Now (replace queue)", "replace"),
     ("Play Next (replace queue)", "replace_next"),
+)
+
+
+# The long-press options of a radio station
+_STATION_OPTIONS = (
+    ("Play Now", "load"),
+    ("Play Next", "insert"),
 )
 
 
@@ -456,97 +499,6 @@ def _queue_option_row(text: str, params: dict[str, Any], cmd: str) -> dict[str, 
 def _queue_option_rows(params: dict[str, Any]) -> list[dict[str, Any]]:
     """Return the five long-press rows for the item identified by params."""
     return [_queue_option_row(text, params, cmd) for text, cmd in _QUEUE_OPTIONS]
-
-
-async def get_track_play_control_menu(
-    mass: MusicAssistant, album_id: str, kwargs: dict[str, Any], play_index: int | str
-) -> dict[str, Any]:
-    """
-    Return the "playControl" menu for a track inside a multi-track album.
-
-    The rows play or queue the tapped track, or load the album from it. An album with one track gets
-    the flat menu instead.
-
-    :param mass: The Music Assistant instance.
-    :param album_id: The album the track is on.
-    :param kwargs: The request's parameters; the artist context in them is passed on to the rows.
-    :param play_index: Position of the tapped track in the album.
-    """
-    # "Play Album from here" has params matching tracks_base_actions' "go" action (handled by the
-    # album branch of _handle_playlistcontrol); ctx carries artist_id/role_id/menu_roles/menu_mode
-    # through when the browse came via an artist. "Play All" only makes sense with more than one
-    # track, hence the delegation.
-    tracks = await mass.music.albums.tracks(album_id, "library", in_library_only=False)
-    idx = int(play_index)
-    track_id = str(tracks[idx].item_id) if 0 <= idx < len(tracks) else None
-    if len(tracks) <= 1:
-        return get_track_play_control_menu_flat({"track_id": track_id})
-    ctx = _context(kwargs)
-    item_loop = [
-        _play_control_row(
-            "item_play",
-            "Play Now (keep queue)",
-            "nowPlaying",
-            {"menu": 1, "track_id": track_id, "cmd": "load"},
-        ),
-        _play_control_row(
-            "item_insert",
-            "Play Next (keep queue)",
-            "parentNoRefresh",
-            {"track_id": track_id, "menu": 1, "cmd": "insert"},
-        ),
-        _play_control_row(
-            "item_add",
-            "Add to the queue",
-            "parentNoRefresh",
-            {"menu": 1, "cmd": "add", "track_id": track_id},
-        ),
-        _play_control_row(
-            "item_playall",
-            "Play Album from here",
-            "nowPlaying",
-            {
-                **ctx,
-                "menu": 1,
-                "play_index": idx,
-                "cmd": "load",
-                "sort": "albumtrack",
-                "album_id": str(album_id),
-            },
-        ),
-    ]
-    return _text_list_menu(item_loop)
-
-
-def get_track_play_control_menu_flat(common_params: dict[str, Any]) -> dict[str, Any]:
-    """
-    Return the menu for a track with no multi-item collection.
-
-    Used for a single-track album and for tracks with no collection (root Tracks, playlist tracks,
-    podcast episodes). The rows are Music Assistant's five long-press options.
-
-    :param common_params: The identity of the track.
-    """
-
-    def _row(style: str, text: str, next_window: str, cmd: str) -> dict[str, Any]:
-        params = {**common_params, "menu": 1, "cmd": cmd}
-        return _play_control_row(style, text, next_window, params)
-
-    item_loop = [
-        _row("item_play", "Play Now (keep queue)", "nowPlaying", "load"),
-        _row("item_insert", "Play Next (keep queue)", "parentNoRefresh", "insert"),
-        _row("item_add", "Add to the queue", "parentNoRefresh", "add"),
-        _row("item_play", "Play Now (replace queue)", "nowPlaying", "replace"),
-        _row("item_insert", "Play Next (replace queue)", "parentNoRefresh", "replace_next"),
-    ]
-    return _text_list_menu(item_loop)
-
-
-def _flat_menu_for_row(page: dict[str, Any]) -> dict[str, Any]:
-    """Return the flat track menu for the single row in a one-row listing page."""
-    if not page["item_loop"]:
-        raise NotImplementedError
-    return get_track_play_control_menu_flat(page["item_loop"][0]["commonParams"])
 
 
 # -- Library lists ---------------------------------------------------------------------------------
@@ -852,7 +804,7 @@ def _all_track_rows(items: list[Any], _index: int = 0) -> list[dict[str, Any]]:
             "type": "audio",
             "style": "itemplay",
             "commonParams": {"track_id": str(item.item_id)},
-            # No goAction override: the base "go" action already adds to the queue.
+            # No goAction override: the base "go" action does what the player's setting says.
         }
         if item.album is not None:
             row["icon"] = cover_icon(item.album.item_id)
@@ -889,7 +841,7 @@ async def get_all_tracks(
         search=search,
         favorite_only=favorite_only,
         window_style="icon_list",
-        base_actions=tracks_base_actions(kwargs, index, quantity),
+        base_actions=tracks_base_actions(kwargs),
     )
 
 
@@ -930,10 +882,6 @@ async def get_tracks(
             # fetching the album again.
             "commonParams": {"track_id": str(item.item_id), "play_index": play_index},
             "playallParams": {"play_index": play_index},
-            # always "playControl", so the menu is chosen at tap time rather than from the queue
-            # state when the listing was fetched
-            "goAction": "playControl",
-            "playControlParams": {"xmlbrowserPlayControl": str(play_index)},
         }
         item_loop.append(row)
     _disable_unavailable(item_loop, window)
@@ -941,7 +889,7 @@ async def get_tracks(
         "count": total,
         "offset": offset,
         "window": {"windowStyle": "text_list"},
-        "base": {"actions": tracks_base_actions(kwargs, index, quantity)},
+        "base": {"actions": tracks_base_actions(kwargs)},
         "item_loop": item_loop,
     }
 
@@ -1017,19 +965,19 @@ async def get_playlist_tracks(
     item_loop = []
     for i, item in enumerate(window):
         play_index = offset + i
-        # No goAction override: the base "go" action adds to the queue.
         row = {
             "text": item.name,
             "type": "audio",
             "style": "itemplay",
             "commonParams": {"uri": item.uri, "play_index": play_index},
+            "playallParams": {"play_index": play_index},
         }
         item_loop.append(row)
     return {
         "count": total,
         "offset": offset,
         "window": {"windowStyle": "text_list"},
-        "base": {"actions": tracks_base_actions(kwargs, index, quantity)},
+        "base": {"actions": tracks_base_actions(kwargs)},
         "item_loop": item_loop,
     }
 
@@ -1207,19 +1155,19 @@ async def get_podcast_episodes(
     item_loop = []
     for i, item in enumerate(window):
         play_index = offset + i
-        # No goAction override: the base "go" action adds to the queue.
         row = {
             "text": item.name,
             "type": "audio",
             "style": "itemplay",
             "commonParams": {"uri": item.uri, "play_index": play_index},
+            "playallParams": {"play_index": play_index},
         }
         item_loop.append(row)
     return {
         "count": total,
         "offset": offset,
         "window": {"windowStyle": "text_list"},
-        "base": {"actions": tracks_base_actions(kwargs, index, quantity)},
+        "base": {"actions": tracks_base_actions(kwargs)},
         "item_loop": item_loop,
     }
 
@@ -1455,8 +1403,7 @@ def _favorites_category_menu(*, anonymous: bool = False, hint_only: bool = False
     :param hint_only: Leave out the type entries, which are all empty (only used with anonymous).
     """
     # Like _search_category_menu, with favorite_only threaded through instead of search. Category
-    # rows reuse the My Music tile icons. The player's presets are not listed here: they are items
-    # of My Music.
+    # rows reuse the My Music tile icons. The player's presets are not listed (see hide_presets).
     categories = [
         ("All Favorites", "favorites_all", "favorites"),
         ("Artists", "artists", "AllArtists"),
@@ -1610,10 +1557,9 @@ MY_MUSIC_NODE = [
         },
     },
     {
-        # Weights run from 40 to 80: after the presets (aioslimproto's own items, weight 35) and
-        # before JiveLite's own Switch Library entry (about 100). The icon is the plain unsized
-        # name: _resolve_static_icon_path strips the requested size suffix and looks for
-        # favorites_225x225_m.png, then favorites.png, in static/.
+        # Weights run from 40 to 80: before JiveLite's own Switch Library entry (about 100). The
+        # icon is the plain unsized name: _resolve_static_icon_path strips the requested size
+        # suffix and looks for favorites_225x225_m.png, then favorites.png, in static/.
         "node": "myMusic",
         "id": "myMusicFavorites",
         "text": "Favorites",
@@ -1624,9 +1570,38 @@ MY_MUSIC_NODE = [
             "go": {"cmd": ["browselibrary", "items"], "params": {"menu": 1, "mode": "favorites"}}
         },
     },
+    {
+        # Lyrion's Sounds & Effects plugin: nature sounds, musical loops, effects and alarm tones. Like a Lyrion
+        # plugin it is an app (isApp), which the device lists under My Apps
+        "node": "home",
+        "id": "sounds",
+        "isApp": 1,
+        "text": "Sounds & Effects",
+        "homeMenuText": "Sounds & Effects",
+        "icon": _menu_icon("icon_internet_radio_remote"),
+        "weight": 85,
+        "actions": {"go": {"cmd": ["masounds", "items"], "params": {"menu": 1}}},
+    },
     # Not included: Settings, Random Mix and plugin-contributed entries (TuneIn etc.), which map to
     # separate MA subsystems.
 ]
+
+
+def hide_presets(cli: Any) -> None:
+    """
+    Keep aioslimproto's menu items of a player's presets off the device, as LMS lists no presets.
+
+    The preset buttons play and save them; the player settings show them.
+
+    :param cli: aioslimproto's CLI, whose _handle_menu is replaced.
+    """
+
+    # aioslimproto's _handle_menu holds only the presets. It also pushes them to a device itself
+    # whenever they change (as a menustatus "replace"), which would put them first in My Music.
+    async def handle_menu(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"item_loop": [], "offset": 0, "count": 0}
+
+    cli._handle_menu = handle_menu
 
 
 # Home-menu shortcut to Now Playing. JiveLite's NowPlayingApplet adds an item with this id itself,
@@ -1756,12 +1731,8 @@ class BrowseLibraryHandler:
             player = self._slimproto.get_player(slim_command.player_id)
             if player is None:
                 raise NotImplementedError  # unknown player: let the built-in handle it
+            # The presets are not listed (see hide_presets).
             menu = get_menu()
-            # The presets are aioslimproto's own menu items (node myMusic, weight 35, so they list
-            # ahead of ours).
-            presets = await self._slimproto.cli._handle_menu(slim_command.player_id)
-            menu["item_loop"] = [*menu["item_loop"], *presets["item_loop"]]
-            menu["count"] += len(presets["item_loop"])
             haextras_items = await haextras.menu_items(
                 self.mass, slim_command.player_id
             )  # HA-EXTRAS
@@ -1856,10 +1827,32 @@ class BrowseLibraryHandler:
             # handler, so without this a plain "never mind" tap would surface as an error.
             return None
 
+        if command == "masounds":
+            return await self._handle_sounds(slim_command)
+
+        if command == "jivefavorites" and list(slim_command.args[:1]) == ["set_preset"]:
+            await self._handle_set_preset(slim_command)
+            return {}
+
         if command != "browselibrary":
             raise NotImplementedError
 
-        return await self._browse_library(slim_command)
+        if slim_command.player_id:
+            self._add_tap_state(slim_command.player_id, slim_command.kwargs)
+        return with_preset_actions(await self._browse_library(slim_command))
+
+    def _add_tap_state(self, player_id: str, kwargs: dict[str, Any]) -> None:
+        """
+        Add what the lists build a tap on a track from: the player's setting, and whether the queue is idle.
+
+        :param player_id: The device the lists are for.
+        :param kwargs: The parameters of the browselibrary request, changed in place.
+        """
+        kwargs[TRACK_SELECT_KWARG] = self.mass.config.get_protocol_value(
+            str(player_id), CONF_TRACK_SELECT, TRACK_SELECT_ADD
+        )
+        queue = self.mass.player_queues.get(self._mass_player_id(player_id))
+        kwargs[QUEUE_IDLE_KWARG] = queue is None or queue.state == PlaybackState.IDLE
 
     async def _browse_library(self, slim_command: SlimCLICommand) -> dict[str, Any]:
         """Answer a browselibrary request by routing on its mode."""
@@ -1932,39 +1925,14 @@ class BrowseLibraryHandler:
         favorite_only: bool,
     ) -> dict[str, Any]:
         """Answer a browselibrary request in tracks mode."""
-        # podcast_id / playlist_id / album_id make this that container's listing.
-        # xmlbrowserPlayControl (the "playControl" re-query) applies to every track listing since
-        # they share tracks_base_actions: an album gets the 4-item menu, the rest the flat menu. For
-        # podcast/playlist/root tracks the tapped row is re-fetched (quantity=1) through that
-        # listing's own function, whose row "commonParams" (track_id or uri) is the identity the
-        # flat menu needs.
-        podcast_id = kwargs.get("podcast_id")
-        playlist_id = kwargs.get("playlist_id")
-        album_id = kwargs.get("album_id")
-        play_control_index = kwargs.get("xmlbrowserPlayControl")
-        if album_id is not None:
-            if play_control_index is not None:
-                return await get_track_play_control_menu(
-                    self.mass, str(album_id), kwargs, play_control_index
-                )
+        # podcast_id / playlist_id / album_id make this that container's listing; with none of them
+        # it is the root-level Tracks browse (get_all_tracks).
+        if (album_id := kwargs.get("album_id")) is not None:
             return await get_tracks(self.mass, str(album_id), kwargs, index, quantity)
-        if podcast_id is not None:
-            if play_control_index is not None:
-                idx = int(play_control_index)
-                page = await get_podcast_episodes(self.mass, str(podcast_id), kwargs, idx, 1)
-                return _flat_menu_for_row(page)
+        if (podcast_id := kwargs.get("podcast_id")) is not None:
             return await get_podcast_episodes(self.mass, str(podcast_id), kwargs, index, quantity)
-        if playlist_id is not None:
-            if play_control_index is not None:
-                idx = int(play_control_index)
-                page = await get_playlist_tracks(self.mass, str(playlist_id), kwargs, idx, 1)
-                return _flat_menu_for_row(page)
+        if (playlist_id := kwargs.get("playlist_id")) is not None:
             return await get_playlist_tracks(self.mass, str(playlist_id), kwargs, index, quantity)
-        # No context id: the root-level Tracks browse (get_all_tracks).
-        if play_control_index is not None:
-            idx = int(play_control_index)
-            page = await get_all_tracks(self.mass, kwargs, idx, 1, search, favorite_only)
-            return _flat_menu_for_row(page)
         return await get_all_tracks(self.mass, kwargs, index, quantity, search, favorite_only)
 
     async def _handle_playlistcontrol(self, slim_command: SlimCLICommand) -> None:
@@ -2171,6 +2139,106 @@ class BrowseLibraryHandler:
             )
 
         return
+
+    async def _handle_sounds(self, slim_command: SlimCLICommand) -> dict[str, Any]:
+        """
+        Answer My Music > Sounds & Effects: its categories, the sounds of one, or play one.
+
+        :param slim_command: masounds items (with a category, or none), or masounds play with the sound's path.
+        """
+        args = slim_command.args
+        kwargs = slim_command.kwargs
+        if args[:1] == ["play"]:
+            if (path := sounds.sound_path(str(kwargs.get("path") or ""))) is not None:
+                await self._play_sound(str(slim_command.player_id), path, not kwargs.get("once"))
+            return {}
+        if category := kwargs.get("category"):
+            return sounds.sounds_menu(str(category))
+        return sounds.categories_menu()
+
+    async def _play_sound(self, player_id: str, path: str, loop: bool = True) -> None:
+        """
+        Play a sound of Sounds & Effects on a device, in a loop until it is stopped.
+
+        The device plays it from the server's web port, outside Music Assistant's queue, as Lyrion does.
+
+        :param player_id: The device.
+        :param path: The sound's path.
+        :param loop: Whether it plays over and over (False plays it once, to preview it).
+        """
+        if (client := self._slimproto.get_player(player_id)) is None:
+            return
+        # a queue that is playing is stopped first: it would take the device's switch to the sound for a
+        # lost stream and restart where it played, replacing the sound. A device that plays the queue
+        # of another player's group leaves that group instead, so the others play on.
+        mass_player_id = self._mass_player_id(player_id)
+        control = self._control_queue(player_id)
+        if control is not None and control[0] != mass_player_id:
+            await self.mass.players.cmd_ungroup(mass_player_id)
+        await self.mass.players.cmd_stop(mass_player_id)
+        url = sounds.sound_url(
+            self._slimproto.ip_address, self._slimproto.cli.cli_port_json, path, loop
+        )
+        metadata = cast("Any", {"title": sounds.TITLES[path]})
+        await client.play_url(url, mime_type="audio/mpeg", metadata=metadata)
+
+    async def _handle_set_preset(self, slim_command: SlimCLICommand) -> None:
+        """
+        Save an item as a preset of the player, which the device asks for when a preset button is held.
+
+        :param slim_command: The command: key (the button) and the item, either as the row of a list
+            names it or as the playlist_index of the queue item (on Now Playing).
+        """
+        player_id = str(slim_command.player_id)
+        kwargs = slim_command.kwargs
+        try:
+            slot = int(kwargs.get("key"))  # type: ignore[arg-type]
+        except TypeError, ValueError:
+            return
+        if slot == 0:
+            slot = 10
+        protocol = self.mass.players.get_protocol(player_id)
+        set_preset = getattr(protocol, "set_preset", None)
+        slots = min(getattr(protocol, "preset_count", 0), DEVICE_PRESET_LIMIT)
+        if set_preset is None or not 1 <= slot <= slots:
+            return
+        if (uri := self._preset_uri(player_id, kwargs)) is None:
+            logger.debug("set_preset: no item to save in %s", kwargs)
+            return
+        await set_preset(slot, uri)
+        title, icon_id = await self._popup_details(uri, None)
+        self._slimproto.cli.push_show_briefly(
+            player_id,
+            text=[f"Preset {slot} saved", title],
+            icon_id=icon_id,
+            duration_ms=3000,
+        )
+
+    def _preset_uri(self, player_id: str, kwargs: dict[str, Any]) -> str | None:
+        """
+        Return the uri of the item a held preset button saves, None when there is none.
+
+        :param player_id: The device.
+        :param kwargs: The parameters of the set_preset command.
+        """
+        if (uri := kwargs.get("uri")) is not None:
+            return str(uri)
+        for key, kind in PRESET_ITEM_KEYS:
+            if (item_id := kwargs.get(key)) is not None:
+                return f"library://{kind}/{item_id}"
+        if (index := kwargs.get("playlist_index")) is None:
+            return None
+        if (
+            queue := self.mass.player_queues.get_active_queue(self._mass_player_id(player_id))
+        ) is None:
+            return None
+        try:
+            items = self.mass.player_queues.items(queue.queue_id, limit=1, offset=int(index))
+        except TypeError, ValueError:
+            items = []
+        queue_item = items[0] if items else queue.current_item
+        media_item = queue_item.media_item if queue_item is not None else None
+        return media_item.uri if media_item is not None else None
 
     async def _popup_details(self, uri: str | None, track: Any) -> tuple[str, str]:
         """
@@ -2379,14 +2447,22 @@ class BrowseLibraryHandler:
 
     async def _alarm_sound_start(self, player_id: str) -> None:
         """
-        Play the player's first preset at the alarm volume.
+        Play the sound of the alarm that is going off at the alarm volume: by default the player's first preset.
 
-        Nothing is played when the first preset is not set or does not play: the device sounds its own alarm tone
-        when no stream has started after about a minute.
+        Nothing is played for an alarm set to the device's own tone, or when there is no sound: the device sounds its
+        own alarm tone when no stream has started after about a minute.
 
         :param player_id: The device whose alarm is going off.
         """
-        uri = self.mass.config.get_protocol_value(player_id, alarmclock.ALARM_PRESET_KEY)
+        ring = self._alarm_ringer.ring_of(player_id)
+        sound = (
+            alarmclock.AlarmBook.load(self.mass, player_id).sound_of(ring.alarm_id) if ring else ""
+        )
+        if sound == alarmclock.BUILTIN_SOUND:
+            logger.info("Alarm of %s: set to the device's own tone", player_id)
+            return
+        path = sounds.sound_path(sound)
+        uri = sound or self.mass.config.get_protocol_value(player_id, alarmclock.ALARM_PRESET_KEY)
         if (
             not uri
             or (mass_player := self.mass.players.get_player(self._mass_player_id(player_id)))
@@ -2399,7 +2475,10 @@ class BrowseLibraryHandler:
         await self.mass.players.cmd_volume_set(
             self._mass_player_id(player_id), alarmclock.ALARM_VOLUME
         )
-        await self.mass.player_queues.play_media(self._mass_player_id(player_id), str(uri))
+        if path is not None:
+            await self._play_sound(player_id, path)
+        else:
+            await self.mass.player_queues.play_media(self._mass_player_id(player_id), str(uri))
 
     async def _alarm_sound_stop(self, player_id: str) -> None:
         """
@@ -2421,6 +2500,12 @@ class BrowseLibraryHandler:
 
         :param player_id: The device whose alarm was dismissed.
         """
+        if self._plays_sound(player_id):
+            # a sound of Sounds & Effects loops until it is stopped, so it stops with the alarm
+            if client := self._slimproto.get_player(player_id):
+                await client.stop()
+            await self._alarm_sound_stop(player_id)
+            return
         # forgetting the volume from before the alarm is all: nothing is stopped or put back
         self._alarm_volume_before.pop(player_id, None)
 
@@ -2468,8 +2553,12 @@ class BrowseLibraryHandler:
             await self._alarm_ringer.on_device_message(player_id, kwargs)
             return {}
         alarm = book.get(kwargs.get("id"))
+        if command == "jiveupdatealarm" and alarm is not None:
+            if "sound" in kwargs:
+                return alarmclock.sound_menu(alarm, book.sound_of(alarm.id), kwargs.get("category"))
+            return alarmclock.update_menu(alarm, book.sound_of(alarm.id))
         if command == "jiveupdatealarm":
-            return alarmclock.update_menu(alarm) if alarm else alarmclock.settings_menu(book)
+            return alarmclock.settings_menu(book)
         if command == "jiveupdatealarmdays":
             return alarmclock.days_menu(alarm) if alarm else alarmclock.settings_menu(book)
         answer = alarmclock.alarm_command(book, list(slim_command.args), dict(kwargs), now)
@@ -2522,8 +2611,8 @@ class BrowseLibraryHandler:
         Handle the "more" action's trackinfo/items command (long-press on a track row).
 
         The rows are Music Assistant's long-press options: Play Now/Play Next (keep queue), Add to
-        the queue, Play Now/Play Next (replace queue). LMS's non-playback rows (credits, genre) are
-        not offered.
+        the queue, Play Now/Play Next (replace queue); a radio station only has Play Now and Play
+        Next. LMS's non-playback rows (credits, genre) are not offered.
 
         :param slim_command: The command the device sent.
         """
@@ -2535,6 +2624,12 @@ class BrowseLibraryHandler:
         track_id = kwargs.get("track_id")
         uri = kwargs.get("uri")
         base_params = {"track_id": track_id} if track_id is not None else {"uri": uri}
+        if _is_radio_uri(uri):
+            # Adding a station or playing it with the queue kept replaces the queue all the same
+            # (see _playlistcontrol), so only the options that differ are offered.
+            return _text_list_menu(
+                [_queue_option_row(text, base_params, cmd) for text, cmd in _STATION_OPTIONS]
+            )
 
         item_loop = _queue_option_rows(base_params)
         # A song inside an album or playlist also offers to play that whole list from here,
@@ -2903,6 +2998,16 @@ class BrowseLibraryHandler:
             # for example an item without a duration, which cannot be seeked
             logger.warning("Seek to %ss was refused by Music Assistant: %s", target, err)
 
+    def _plays_sound(self, player_id: str | None) -> bool:
+        """
+        Return whether a device plays a sound of Sounds & Effects.
+
+        :param player_id: The device.
+        """
+        client = self._slimproto.get_player(player_id) if player_id else None
+        media = client.current_media if client else None
+        return media is not None and sounds.is_sound_url(media.url)
+
     def _mass_player_id(self, player_id: str) -> str:
         """
         Return the id of the Music Assistant player a device belongs to, for its queue and commands.
@@ -3033,6 +3138,7 @@ class BrowseLibraryHandler:
         result = await self._queue_status(slim_command)
         if not result.get("item_loop"):
             result.pop("item_loop", None)
+        self._mark_empty_presets(slim_command.player_id, result)
         result.update(self._device_reports.status_fields(slim_command.player_id))
         if self._has_alarm_clock(slim_command.player_id):
             # the time of the next alarm: the device keeps it and rings by itself when it is due
@@ -3044,6 +3150,26 @@ class BrowseLibraryHandler:
                 )
             )
         return result
+
+    def _mark_empty_presets(self, player_id: str | None, result: dict[str, Any]) -> None:
+        """
+        Report a preset that is not set as undefined in the status, as LMS does.
+
+        The device then answers its button with a bump instead of sending a press that plays nothing.
+
+        :param player_id: The device.
+        :param result: The status response; its preset_loop and preset_data are changed in place.
+        """
+        player = self._slimproto.get_player(player_id) if player_id else None
+        preset_loop = result.get("preset_loop")
+        if player is None or not isinstance(preset_loop, list):
+            return
+        preset_data = result.get("preset_data")
+        for index, preset in enumerate(player.presets[: len(preset_loop)]):
+            if not preset.uri:
+                preset_loop[index] = 0
+                if isinstance(preset_data, list) and index < len(preset_data):
+                    preset_data[index] = {}
 
     async def _queue_status(self, slim_command: SlimCLICommand) -> dict[str, Any]:
         """
@@ -3087,6 +3213,9 @@ class BrowseLibraryHandler:
         if "playlist_timestamp" in result:
             result["playlist_timestamp"] = float(result["playlist_timestamp"])
 
+        if self._plays_sound(player_id):
+            # a sound of Sounds & Effects plays outside the queue: Now Playing shows it, not the queue
+            return result
         queue = self.mass.player_queues.get_active_queue(self._mass_player_id(player_id))
         if queue is None:
             # No active queue: the built-in's own result stands untouched.

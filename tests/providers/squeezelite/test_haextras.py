@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any, Self
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -185,3 +185,13 @@ async def test_a_camera_reply_that_is_not_an_image_or_too_large_is_refused(
     monkeypatch.setattr(haextras, "CAMERA_MAX_BYTES", 8)
     with pytest.raises(ValueError, match="too large"):
         await haextras._camera_frame(_ha(_Reply(b"0123456789abcdef")), "camera.doorbell")
+
+
+async def test_the_menu_entry_is_an_app_listed_under_my_apps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As Sounds & Effects, HA Extras is an app (isApp), which the device lists under My Apps."""
+    monkeypatch.setattr(haextras, "_screensavers", AsyncMock(return_value=[]))
+    (entry,) = await haextras.menu_items(_mass(enabled=True, ha=MagicMock()), "p")
+    assert (entry["node"], entry["isApp"]) == ("home", 1)
+    assert entry["actions"]["go"]["cmd"] == ["haextras", "items"]

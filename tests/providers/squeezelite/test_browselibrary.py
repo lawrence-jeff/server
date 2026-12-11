@@ -74,18 +74,6 @@ def test_queue_option_rows_send_the_item_params_with_each_cmd() -> None:
     ]
 
 
-def test_flat_play_control_menu_has_five_rows_with_menu_param() -> None:
-    """A track with no collection gets the five options, each carrying menu:1 and its cmd."""
-    page = bl.get_track_play_control_menu_flat({"uri": "x://1"})
-    rows = page["item_loop"]
-    assert page["count"] == 5
-    params = [r["actions"]["go"]["params"] for r in rows]
-    assert [p["cmd"] for p in params] == ["load", "insert", "add", "replace", "replace_next"]
-    assert all(p["uri"] == "x://1" and p["menu"] == 1 for p in params)
-    assert rows[0]["style"] == "item_play"
-    assert rows[1]["actions"]["go"]["nextWindow"] == "parentNoRefresh"
-
-
 def test_standalone_actions_bake_the_item_params() -> None:
     """A template's itemsParams is resolved from the item's own field, since it only works in a base."""
     base = {

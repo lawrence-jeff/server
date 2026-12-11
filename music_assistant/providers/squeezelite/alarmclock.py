@@ -8,6 +8,9 @@ is pressed. So Music Assistant only stores the alarms and answers the menus of t
 a Logitech Media Server builds them but without a choice of sound, shuffle, fade or volume, which belong to a server that plays
 the alarm. A device without the applet (a piCorePlayer) never rings, so it does not get the menus.
 
+Each alarm has a sound, as on Lyrion: the player's first preset (the default), one of the sounds of Sounds & Effects (see
+sounds), what an "alarm" command named in its url (Home Assistant's Squeezebox integration), or the device's own alarm tone.
+
 The alarms of a player are stored with its settings as one JSON text.
 """
 
@@ -22,6 +25,8 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
 from music_assistant.helpers.datetime import host_timezone_name
+
+from . import sounds
 
 if TYPE_CHECKING:
     from music_assistant import MusicAssistant
@@ -38,6 +43,10 @@ ALARM_STOP_CHECK_SECONDS = 1.5
 ALARM_PRESET_KEY = "preset_1"
 # the Model of the devices that have the AlarmSnooze applet (Squeezebox Radio, Touch, Controller and Boom)
 ALARM_MODELS = frozenset({"baby", "fab4", "controller", "boom"})
+# the sound of an alarm: "" is the first preset, BUILTIN_SOUND the device's own tone, "loop://<path>" a sound of Sounds &
+# Effects, anything else a uri that Music Assistant plays
+BUILTIN_SOUND = "builtin"
+_SOUND_TITLES = {"": "First Preset", BUILTIN_SOUND: "Built-in Alarm Tone"}
 DAY_NAMES = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
 ALL_DAYS = "1111111"
 DEFAULT_NEW_ALARM_TIME = 7 * 3600  # the time the entry window starts on
@@ -120,6 +129,9 @@ class AlarmBook:
         """Initialize the alarms of a player."""
         self.enabled = enabled
         self.alarms = alarms or []
+        # the sound of each alarm that does not play the first preset, by the alarm's id; kept apart from the alarms,
+        # so that alarms stored before there were sounds, or read by a version without them, stay readable
+        self.sounds: dict[str, str] = {}
 
     @classmethod
     def load(cls, mass: MusicAssistant, player_id: str) -> AlarmBook:
@@ -128,14 +140,33 @@ class AlarmBook:
         try:
             data = json.loads(str(raw)) if raw else {}
             alarms = [Alarm(**item) for item in data.get("alarms", [])]
-            return cls(bool(data.get("enabled", True)), alarms)
+            book = cls(bool(data.get("enabled", True)), alarms)
+            stored = data.get("sounds")
+            for alarm_id, sound in (stored if isinstance(stored, dict) else {}).items():
+                book.set_sound(str(alarm_id), sound)
+            return book
         except ValueError, TypeError, AttributeError:
             return cls()
 
     def save(self, mass: MusicAssistant, player_id: str) -> None:
         """Store the alarms with the player's settings."""
-        data = {"enabled": self.enabled, "alarms": [asdict(alarm) for alarm in self.alarms]}
+        data = {
+            "enabled": self.enabled,
+            "alarms": [asdict(alarm) for alarm in self.alarms],
+            "sounds": {key: value for key, value in self.sounds.items() if self.get(key)},
+        }
         mass.config.set_protocol_value(player_id, CONF_ALARMS, json.dumps(data))
+
+    def sound_of(self, alarm_id: str) -> str:
+        """Return the sound of an alarm: "" for the first preset (see BUILTIN_SOUND for the others)."""
+        return self.sounds.get(alarm_id, "")
+
+    def set_sound(self, alarm_id: str, sound: Any) -> None:
+        """Set the sound of an alarm; nothing, "0" or CURRENT_PLAYLIST is the first preset, as on Lyrion."""
+        if (value := str(sound or "").strip()) not in ("", "0", "CURRENT_PLAYLIST"):
+            self.sounds[alarm_id] = value
+        else:
+            self.sounds.pop(alarm_id, None)
 
     def get(self, alarm_id: Any) -> Alarm | None:
         """Return the alarm with this id."""
@@ -308,8 +339,76 @@ def settings_menu(book: AlarmBook) -> dict[str, Any]:
     return {"count": len(items), "offset": "0", "item_loop": items}
 
 
-def update_menu(alarm: Alarm) -> dict[str, Any]:
-    """Return the screen of one alarm: on or off, the time, the days, repeat or one time, and remove."""
+def sound_title(sound: str) -> str:
+    """
+    Return how an alarm's sound is shown.
+
+    :param sound: The sound as an alarm stores it.
+    """
+    if sound in _SOUND_TITLES:
+        return _SOUND_TITLES[sound]
+    return sounds.TITLES.get(sounds.sound_path(sound) or "", sound)
+
+
+def sound_menu(alarm: Alarm, sound: str, category: Any = None) -> dict[str, Any]:
+    """
+    Return the choice of an alarm's sound: the first preset, the device's own tone and the categories of Sounds & Effects.
+
+    :param alarm: The alarm.
+    :param sound: Its sound now.
+    :param category: The category of Sounds & Effects to list the sounds of, or None for the first screen.
+    """
+
+    def choice(title: str, value: str) -> dict[str, Any]:
+        actions: dict[str, Any] = {
+            "do": {
+                "player": 0,
+                "cmd": ["alarm", "update"],
+                "params": {"id": alarm.id, "url": value or "0"},
+            }
+        }
+        if path := sounds.sound_path(value):
+            # the device plays this when Play is pressed on the row, so a sound can be heard before it is chosen
+            actions["preview"] = {
+                "player": 0,
+                "cmd": ["masounds", "play"],
+                "params": {"path": path, "once": 1},
+            }
+        return {
+            "text": title,
+            "radio": int(value == sound),
+            "onClick": "refreshOrigin",
+            "actions": actions,
+        }
+
+    if category:
+        _title, category_sounds = sounds.CATEGORIES.get(str(category), ("", ()))
+        items = [choice(title, f"{sounds.LOOP_PREFIX}{path}") for path, title in category_sounds]
+    else:
+        items = [choice(title, value) for value, title in _SOUND_TITLES.items()]
+        items += [
+            {
+                "text": title,
+                "actions": {
+                    "go": {
+                        "player": 0,
+                        "cmd": ["jiveupdatealarm"],
+                        "params": {"id": alarm.id, "sound": 1, "category": key},
+                    }
+                },
+            }
+            for key, (title, _sounds) in sounds.CATEGORIES.items()
+        ]
+    return {"count": len(items), "offset": "0", "item_loop": items}
+
+
+def update_menu(alarm: Alarm, sound: str = "") -> dict[str, Any]:
+    """
+    Return the screen of one alarm: on or off, the time, the days, the sound, repeat or one time, and remove.
+
+    :param alarm: The alarm.
+    :param sound: Its sound, as the alarm stores it.
+    """
 
     def update(**params: Any) -> dict[str, Any]:
         return {"player": 0, "cmd": ["alarm", "update"], "params": {"id": alarm.id, **params}}
@@ -326,6 +425,16 @@ def update_menu(alarm: Alarm) -> dict[str, Any]:
             "text": "Choose Days",
             "actions": {
                 "go": {"player": 0, "cmd": ["jiveupdatealarmdays"], "params": {"id": alarm.id}}
+            },
+        },
+        {
+            "text": f"Alarm Sound: {sound_title(sound)}",
+            "actions": {
+                "go": {
+                    "player": 0,
+                    "cmd": ["jiveupdatealarm"],
+                    "params": {"id": alarm.id, "sound": 1},
+                }
             },
         },
         {
@@ -401,11 +510,10 @@ def alarms_query(book: AlarmBook, alarm_filter: str = "all") -> dict[str, Any]:
                 "dow": _days_list(alarm.days),
                 "enabled": str(int(alarm.enabled)),
                 "repeat": str(int(alarm.repeat)),
-                # Home Assistant's Squeezebox integration reads both for every alarm. The device rings
-                # its own sound at its own volume, so these only stand in for the playlist and volume
-                # of a server alarm.
+                # Home Assistant's Squeezebox integration reads both for every alarm: the volume the
+                # sound is played at and the sound ("" is the first preset)
                 "volume": str(ALARM_VOLUME),
-                "url": "",
+                "url": book.sound_of(alarm.id),
             }
             for alarm in chosen
         ],
@@ -446,6 +554,8 @@ def alarm_command(
         )
         book.arm(alarm, now)
         book.alarms.append(alarm)
+        if "url" in kwargs:
+            book.set_sound(alarm.id, kwargs["url"])
         return {"id": alarm.id}
     elif what == "delete":
         book.alarms = [alarm for alarm in book.alarms if not _same_id(alarm.id, kwargs.get("id"))]
@@ -458,6 +568,8 @@ def alarm_command(
             target.repeat = bool(_as_int(kwargs["repeat"], 1))
         if "dow" in kwargs:
             target.days = _days_from_list(str(kwargs["dow"]))
+        if "url" in kwargs:
+            book.set_sound(target.id, kwargs["url"])
         flags = list(target.days)
         if "dowAdd" in kwargs and 0 <= _as_int(kwargs["dowAdd"], -1) < 7:
             flags[_as_int(kwargs["dowAdd"])] = "1"

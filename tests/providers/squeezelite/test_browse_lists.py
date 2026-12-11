@@ -7,9 +7,11 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from music_assistant_models.enums import PlaybackState
 
 from music_assistant.providers.squeezelite import browselibrary as bl
 from music_assistant.providers.squeezelite import browseuser, haextras
+from music_assistant.providers.squeezelite.constants import QUEUE_IDLE_KWARG, TRACK_SELECT_KWARG
 
 
 def _item(name: str, item_id: int = 1, **extra: Any) -> SimpleNamespace:
@@ -210,14 +212,14 @@ async def test_the_flat_track_list_shows_title_and_artist() -> None:
     assert row["text"] == "Song\nBand"
     assert row["icon-id"] == "42"
     assert row["commonParams"] == {"track_id": "9"}
-    # presets are set from Music Assistant's player settings, so rows carry no data for saving one
+    # the actions of the preset buttons are added by the dispatcher (see with_preset_actions)
     assert "presetParams" not in row
     assert not any(name.startswith("set-preset") for name in page["base"]["actions"])
     assert page["window"] == {"windowStyle": "icon_list"}
 
 
-async def test_an_albums_tracks_keep_their_position_and_open_the_play_menu() -> None:
-    """Each row knows its place in the album, and a tap opens the play control menu."""
+async def test_an_albums_tracks_keep_their_position_and_a_tap_needs_no_menu() -> None:
+    """Each row knows its place in the album; a tap runs the list's action, holding shows the menu."""
     albums = SimpleNamespace(
         tracks=AsyncMock(
             return_value=[_item(f"T{i}", 10 + i) for i in range(4)]
@@ -229,8 +231,7 @@ async def test_an_albums_tracks_keep_their_position_and_open_the_play_menu() -> 
     assert (page["count"], page["offset"]) == (5, 2)
     rows = page["item_loop"]
     assert [r["commonParams"]["play_index"] for r in rows] == [2, 3, 4]
-    assert all(r["goAction"] == "playControl" for r in rows[:2])
-    assert rows[0]["playControlParams"] == {"xmlbrowserPlayControl": "2"}
+    assert not any("goAction" in r for r in rows)
     assert rows[2]["text"].startswith("(offline) ")
     assert page["window"] == {"windowStyle": "text_list"}
 
@@ -426,7 +427,8 @@ def test_the_home_menu_has_now_playing_my_music_and_the_alarm_entry() -> None:
     modes = {
         item["actions"]["go"]["params"]["mode"]
         for item in menu["item_loop"]
-        if item.get("node") == "myMusic" and "actions" in item
+        if item.get("node") == "myMusic"
+        and item.get("actions", {}).get("go", {}).get("cmd") == ["browselibrary", "items"]
     }
     assert modes == {
         "artists",
@@ -478,10 +480,6 @@ def _browse(*args: Any, **kwargs: Any) -> SimpleNamespace:
         ({"mode": "favorites_all"}, "get_favorites_all"),
         ({"mode": "tracks"}, "get_all_tracks"),
         ({"mode": "tracks", "album_id": 3}, "get_tracks"),
-        (
-            {"mode": "tracks", "album_id": 3, "xmlbrowserPlayControl": 1},
-            "get_track_play_control_menu",
-        ),
         ({"mode": "tracks", "playlist_id": 3}, "get_playlist_tracks"),
         ({"mode": "tracks", "podcast_id": 3}, "get_podcast_episodes"),
     ],
@@ -544,40 +542,14 @@ async def test_the_page_arguments_are_taken_from_the_command(
     assert mock.await_args.args[1:] == (0, None, None, False)
 
 
-async def test_a_play_control_menu_for_a_playlist_or_podcast_row_is_a_flat_menu(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The row at the position is looked up alone and turned into the five-option menu."""
-    page = {"item_loop": [{"commonParams": {"uri": "x://1"}}]}
-    getters = {
-        name: AsyncMock(return_value=page)
-        for name in ("get_playlist_tracks", "get_podcast_episodes", "get_all_tracks")
-    }
-    for name, mock in getters.items():
-        monkeypatch.setattr(bl, name, mock)
-    flat = MagicMock(return_value={"flat": True})
-    monkeypatch.setattr(bl, "_flat_menu_for_row", flat)
-    handler = _handler(SimpleNamespace())
-    cases: tuple[tuple[dict[str, Any], str], ...] = (
-        ({"playlist_id": 3}, "get_playlist_tracks"),
-        ({"podcast_id": 3}, "get_podcast_episodes"),
-        ({}, "get_all_tracks"),
-    )
-    for extra, name in cases:
-        result = await handler._browse_tracks(
-            {**extra, "xmlbrowserPlayControl": 2}, 0, None, None, False
-        )
-        assert result == {"flat": True}
-        args = getters[name].await_args.args  # type: ignore[union-attr]
-        # one row, at the position the device asked for
-        assert args[-2:] == (2, 1) or args[-4:-2] == (2, 1)
-    assert flat.call_count == 3
-
-
 def _dispatch_handler(*, known_player: bool = True) -> Any:
     # a player set to browse as nobody: the setting is read for every command
     handler = _handler(
-        SimpleNamespace(config=SimpleNamespace(get_protocol_value=lambda *_: "anonymous"))
+        SimpleNamespace(
+            config=SimpleNamespace(get_protocol_value=lambda *_: "anonymous"),
+            players=SimpleNamespace(get_player_id_of_protocol=lambda _id: None),
+            player_queues=SimpleNamespace(get=lambda _id: None),
+        )
     )
     cli = MagicMock()
     cli._handle_menu = AsyncMock(return_value={"item_loop": [{"id": "preset1", "text": "Preset"}]})
@@ -593,10 +565,10 @@ def _command(command: str, *args: Any, **kwargs: Any) -> SimpleNamespace:
     return SimpleNamespace(command=command, player_id="p1", args=list(args), kwargs=kwargs)
 
 
-async def test_the_menu_command_adds_the_presets_and_the_ha_extras_entry(
+async def test_the_menu_command_adds_the_ha_extras_entry_but_no_presets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The home menu is ours, then the player's presets, then HA Extras when it is on."""
+    """The home menu is ours, then HA Extras when it is on; the presets are not listed, as on LMS."""
     monkeypatch.setattr(
         haextras, "menu_items", AsyncMock(return_value=[{"id": "haextras", "text": "HA"}])
     )
@@ -604,9 +576,13 @@ async def test_the_menu_command_adds_the_presets_and_the_ha_extras_entry(
     menu = await handler(_command("menu", 0, 100))
     ids = [item["id"] for item in menu["item_loop"]]
     assert ids[0] == "appletNowPlaying"
-    assert ids[-4:] == ["preset1", "haextras", "settingsBrowseUser", "settingsBrowseUserHelp"]
+    assert "preset1" not in ids
+    assert ids[-3:] == [
+        "haextras",
+        "settingsBrowseUser",
+        "settingsBrowseUserHelp",
+    ]
     assert menu["count"] == len(ids)
-    handler.provider.slimproto.cli._handle_menu.assert_awaited_once_with("p1")
 
 
 async def test_the_menu_command_for_an_unknown_player_is_the_built_ins() -> None:
@@ -680,57 +656,14 @@ async def test_browselibrary_commands_go_to_the_browse_routing(
     handler._browse_library.assert_awaited_once_with(message)
 
 
-async def test_a_song_in_an_album_offers_four_options_including_the_whole_album() -> None:
-    """The menu is for the tapped song, and Play Album from here carries the artist context."""
-    albums = SimpleNamespace(
-        tracks=AsyncMock(return_value=[_item("A", 10), _item("B", 11), _item("C", 12)])
-    )
-    menu = await bl.get_track_play_control_menu(
-        _mass(albums=albums), "3", {"artist_id": 8, "role_id": "ALBUMARTIST"}, "1"
-    )
-    albums.tracks.assert_awaited_once_with("3", "library", in_library_only=False)
-    assert [row["text"] for row in menu["item_loop"]] == [
-        "Play Now (keep queue)",
-        "Play Next (keep queue)",
-        "Add to the queue",
-        "Play Album from here",
-    ]
-    first = menu["item_loop"][0]["actions"]["go"]["params"]
-    assert first["track_id"] == "11"
-    assert first["cmd"] == "load"
-    whole = menu["item_loop"][3]["actions"]["go"]["params"]
-    assert whole["album_id"] == "3"
-    assert whole["play_index"] == 1
-    assert whole["sort"] == "albumtrack"
-    assert whole["artist_id"] == "8"
-    assert whole["role_id"] == "ALBUMARTIST"
-
-
-async def test_a_single_track_album_gets_the_flat_five_option_menu() -> None:
-    """Play Album from here only makes sense with more than one track."""
-    albums = SimpleNamespace(tracks=AsyncMock(return_value=[_item("A", 10)]))
-    menu = await bl.get_track_play_control_menu(_mass(albums=albums), "3", {}, 0)
-    assert len(menu["item_loop"]) == 5
-    assert "Play Album from here" not in _texts_of(menu)
-
-
-def _texts_of(menu: dict[str, Any]) -> list[str]:
-    return [row["text"] for row in menu["item_loop"]]
-
-
-def test_a_row_menu_needs_a_row() -> None:
-    """With nothing at the position there is no menu to build."""
-    with pytest.raises(NotImplementedError):
-        bl._flat_menu_for_row({"item_loop": []})
-
-
 def test_the_tracks_template_loads_the_album_only_with_an_album_context() -> None:
     """A tap inside an album loads it from that song; elsewhere it adds the song to the queue."""
     in_album = bl.tracks_base_actions({"album_id": "4"})["go"]
     assert in_album["itemsParams"] == "playallParams"
     assert in_album["params"]["cmd"] == "load"
     assert in_album["nextWindow"] == "nowPlaying"
-    elsewhere = bl.tracks_base_actions({})["go"]
+    # with the player set to add (the behaviour before the setting), a tap elsewhere adds the song
+    elsewhere = bl.tracks_base_actions({TRACK_SELECT_KWARG: "add"})["go"]
     assert elsewhere["itemsParams"] == "commonParams"
     assert elsewhere["params"]["cmd"] == "add"
     assert elsewhere["nextWindow"] == "refresh"
@@ -759,3 +692,181 @@ async def test_an_anonymous_player_with_no_favorites_of_any_type_gets_only_the_h
     with browseuser.acting_as(SimpleNamespace(user_id="2")):  # type: ignore[arg-type]
         as_user = await handler._browse_library(_browse(0, 10, mode="favorites"))
     assert as_user["count"] == 8  # a user keeps the full menu, even with nothing favorited yet
+
+
+def test_the_play_button_on_a_track_outside_an_album_plays_it_now() -> None:
+    """As on LMS, Play starts the track, also where a tap adds it to the queue."""
+    play = bl.tracks_base_actions({TRACK_SELECT_KWARG: "add"})["play"]
+    assert play["cmd"] == ["playlistcontrol"]
+    assert play["itemsParams"] == "commonParams"
+    assert play["params"]["cmd"] == "load"
+    assert play["nextWindow"] == "nowPlaying"
+    # inside an album Play already loads the album from that song
+    assert bl.tracks_base_actions({"album_id": "4"})["play"]["itemsParams"] == "playallParams"
+
+
+def test_a_playable_list_gets_the_actions_of_the_preset_buttons() -> None:
+    """A held preset button saves the row's item: the base actions name it by commonParams."""
+    page = {"base": {"actions": bl.tracks_base_actions({})}, "item_loop": []}
+    bl.with_preset_actions(page)
+    actions = page["base"]["actions"]
+    assert actions["set-preset-1"] == {
+        "player": 0,
+        "cmd": ["jivefavorites", "set_preset"],
+        "itemsParams": "commonParams",
+        "params": {"key": 1},
+    }
+    # the tenth preset is key 0, as on LMS
+    assert actions["set-preset-0"]["params"] == {"key": 0}
+
+
+def test_rows_with_their_own_actions_get_preset_actions_with_their_item() -> None:
+    """Search All rows carry their own actions, so the item goes into the params."""
+    row = {
+        "commonParams": {"uri": "library://radio/7"},
+        "actions": {"play": {"cmd": ["playlistcontrol"], "params": {"cmd": "load"}}},
+    }
+    page = bl.with_preset_actions({"item_loop": [row]})
+    assert page["item_loop"][0]["actions"]["set-preset-3"]["params"] == {
+        "uri": "library://radio/7",
+        "key": 3,
+    }
+
+
+def test_an_offline_row_cannot_be_saved_as_a_preset() -> None:
+    """A held preset button on an "(offline)" row does nothing, also with playable base actions."""
+    base = {"play": {"cmd": ["playlistcontrol"], "params": {"cmd": "load"}}}
+    row = {"text": "(offline) X", "unavailable": 1, "actions": {}}
+    page = bl.with_preset_actions({"base": {"actions": base}, "item_loop": [row]})
+    assert page["item_loop"][0]["actions"]["set-preset-3"] == bl._no_op()
+
+
+def test_a_menu_of_categories_gets_no_preset_actions() -> None:
+    """Only rows that play an item can be saved as a preset."""
+    page = bl._search_category_menu("x")
+    bl.with_preset_actions(page)
+    assert not any(
+        name.startswith("set-preset") for row in page["item_loop"] for name in row["actions"]
+    )
+
+
+async def test_browselibrary_answers_carry_the_preset_actions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The dispatcher adds them to every list it answers."""
+    monkeypatch.setattr(haextras, "handle", AsyncMock(return_value=None))
+    handler = _dispatch_handler()
+    handler._browse_library = AsyncMock(
+        return_value={"base": {"actions": bl.tracks_base_actions({})}, "item_loop": []}
+    )
+    page = await handler(_command("browselibrary", "items", 0, 10, mode="tracks"))
+    assert "set-preset-1" in page["base"]["actions"]
+
+
+def test_sounds_and_effects_is_an_app_as_on_lyrion() -> None:
+    """The device lists an app under My Apps, as it does Lyrion's Sounds & Effects plugin."""
+    sounds_item = next(i for i in bl.get_menu()["item_loop"] if i["id"] == "sounds")
+    assert sounds_item["isApp"] == 1
+    assert sounds_item["node"] == "home"
+    assert sounds_item["actions"]["go"]["cmd"] == ["masounds", "items"]
+
+
+@pytest.mark.parametrize(
+    ("select", "kwargs", "cmd", "items_params"),
+    [
+        # as Lyrion: the track and the ones after it in its album, playlist or podcast
+        ("play_all", {"album_id": "4"}, "load", "playallParams"),
+        ("play_all", {"playlist_id": "7"}, "load", "playallParams"),
+        # an episode plays on its own: the podcast lists the newest first
+        ("play_all", {"podcast_id": "3"}, "load", "commonParams"),
+        # search results and all tracks: there is no list after the track, so only it plays
+        ("play_all", {"search": "x"}, "load", "commonParams"),
+        ("play_all", {}, "load", "commonParams"),
+        # only the track, also in an album
+        ("play", {"album_id": "4"}, "load", "commonParams"),
+        ("play", {"playlist_id": "7"}, "load", "commonParams"),
+        # added to the queue, except in an album, as before the setting
+        ("add", {"playlist_id": "7"}, "add", "commonParams"),
+        ("add", {"album_id": "4"}, "load", "playallParams"),
+    ],
+)
+def test_a_tap_on_a_track_follows_the_player_setting(
+    select: str, kwargs: dict[str, Any], cmd: str, items_params: str
+) -> None:
+    """The player setting When selecting a track decides what a tap does."""
+    go = bl.tracks_base_actions({**kwargs, TRACK_SELECT_KWARG: select})["go"]
+    assert (go["params"]["cmd"], go["itemsParams"]) == (cmd, items_params)
+    # playing goes to Now Playing; adding stays on the list
+    assert go["nextWindow"] == ("refresh" if cmd == "add" else "nowPlaying")
+
+
+def test_a_tap_adds_when_the_player_has_no_setting() -> None:
+    """Without the setting a tap in a playlist adds the track, as in Music Assistant; an album still plays."""
+    go = bl.tracks_base_actions({"playlist_id": "7"})["go"]
+    assert (go["params"]["cmd"], go["itemsParams"]) == ("add", "commonParams")
+    go = bl.tracks_base_actions({"album_id": "4"})["go"]
+    assert (go["params"]["cmd"], go["itemsParams"]) == ("load", "playallParams")
+
+
+def test_adding_to_an_idle_queue_goes_to_now_playing() -> None:
+    """Adding starts an idle queue, so the device shows what now plays; otherwise it stays on the list."""
+    idle = bl.tracks_base_actions({TRACK_SELECT_KWARG: "add", QUEUE_IDLE_KWARG: True})["go"]
+    assert idle["nextWindow"] == "nowPlaying"
+    busy = bl.tracks_base_actions({TRACK_SELECT_KWARG: "add", QUEUE_IDLE_KWARG: False})["go"]
+    assert busy["nextWindow"] == "refresh"
+
+
+async def test_the_lists_learn_the_setting_and_whether_the_queue_is_idle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The dispatcher passes both to the lists, from the queue of the player the device belongs to."""
+    monkeypatch.setattr(haextras, "handle", AsyncMock(return_value=None))
+    handler = _dispatch_handler()
+    queues = {"mass-p1": SimpleNamespace(state=PlaybackState.PLAYING)}
+    handler.mass.players.get_player_id_of_protocol = lambda _id: "mass-p1"
+    handler.mass.player_queues.get = queues.get
+    handler._browse_library = AsyncMock(return_value={})
+    message = _command("browselibrary", "items", 0, 10, mode="tracks")
+    await handler(message)
+    assert message.kwargs[TRACK_SELECT_KWARG] == "anonymous"  # what the config mock answers
+    assert message.kwargs[QUEUE_IDLE_KWARG] is False
+    queues["mass-p1"] = SimpleNamespace(state=PlaybackState.IDLE)
+    await handler(message)
+    assert message.kwargs[QUEUE_IDLE_KWARG] is True
+
+
+async def test_the_rows_of_a_playlist_carry_their_position_for_playing_from_there() -> None:
+    """PlayallParams names the row's position, which loads the playlist from it."""
+    tracks = AsyncMock(return_value=[_item("A", 1), _item("B", 2)])
+    playlists = SimpleNamespace(tracks=tracks)
+    page = await bl.get_playlist_tracks(_mass(playlists=playlists), "7", {"playlist_id": "7"})
+    assert [row["playallParams"] for row in page["item_loop"]] == [
+        {"play_index": 0},
+        {"play_index": 1},
+    ]
+
+
+async def test_the_presets_are_kept_off_the_device_menus() -> None:
+    """As on LMS: the buttons play and save them, also after aioslimproto pushes a change."""
+    raw = {"item_loop": [{"id": "preset_1", "text": "Radio", "node": "myMusic", "weight": 35}]}
+    cli = SimpleNamespace(_handle_menu=AsyncMock(return_value=raw))
+    bl.hide_presets(cli)
+    menu = await cli._handle_menu("p1")
+    assert menu == {"item_loop": [], "offset": 0, "count": 0}
+
+
+async def test_holding_a_station_offers_only_play_now_and_play_next() -> None:
+    """Adding a station replaces the queue all the same, so the menu has two rows."""
+    handler = _handler(SimpleNamespace())
+    command = _command("trackinfo", "items", 0, 10, uri="tunein://radio/7")
+    menu = await handler._handle_trackinfo(command)
+    assert [row["text"] for row in menu["item_loop"]] == ["Play Now", "Play Next"]
+    cmds = [row["actions"]["go"]["params"] for row in menu["item_loop"]]
+    assert cmds == [
+        {"uri": "tunein://radio/7", "cmd": "load"},
+        {"uri": "tunein://radio/7", "cmd": "insert"},
+    ]
+    assert [row["nextWindow"] for row in menu["item_loop"]] == ["nowPlaying", "parent"]
+    # a track keeps every option
+    track = await handler._handle_trackinfo(_command("trackinfo", "items", uri="x://track/1"))
+    assert len(track["item_loop"]) == 5
