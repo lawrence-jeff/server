@@ -55,6 +55,11 @@ NEXT_SEGMENT_WAIT: Final[int] = 2 * LIVE_SEGMENT_SECONDS
 # for nothing; the queue stops it at its pause timeout, which is shorter than this.
 IDLE_TIMEOUT: Final[int] = BUFFER_INACTIVITY_TIMEOUT
 
+# Seconds the stream of a live source runs on without a request. A live source never resumes in
+# its stream (a resume gets a new one), and a player that plays it asks for the playlist every
+# segment, so a stream nobody asks for is one its player let go.
+LIVE_SOURCE_IDLE_TIMEOUT: Final[int] = 30
+
 # Seconds between two looks at whether a waiting request or encode can go on.
 _CHECK_INTERVAL: Final[float] = 0.5
 
@@ -79,18 +84,21 @@ class LiveHlsStream:
         still_wanted: Callable[[], bool],
         logger: logging.Logger,
         window: bool = False,
+        idle_timeout: float | None = None,
     ) -> None:
         """
         Initialize the stream, on the first request for its playlist.
 
         :param sample_rate: Sample rate of the stream.
         :param head_start: Seconds of audio the encode of the stream hands over at once when it
-            starts, and runs ahead of the newest segment a player asked for. It is rounded up
-            to whole segments.
+            starts and, in a stream without a window, runs ahead of the newest segment a player
+            asked for. It is rounded up to whole segments.
         :param still_wanted: Reports whether the stream is still wanted, as when the playback
             session it belongs to still plays.
         :param logger: Logger for an encode that fails.
         :param window: List only the last minute, and run with the source.
+        :param idle_timeout: Seconds the stream runs on without a request, `IDLE_TIMEOUT` when
+            not given.
         """
         self.head_start_segments = max(ceil(head_start / LIVE_SEGMENT_SECONDS), 1)
         # whether the encode ended, for good: the playlist lists no more segments
@@ -98,11 +106,14 @@ class LiveHlsStream:
         self._sample_rate = sample_rate
         self._window = round(WINDOW_SECONDS / LIVE_SEGMENT_SECONDS) if window else None
         self._still_wanted = still_wanted
+        self._idle_timeout = IDLE_TIMEOUT if idle_timeout is None else idle_timeout
         self._logger = logger
         self._init: bytes | None = None
         # the segments kept, and the length of every segment cut, by number
         self._segments: dict[int, bytes] = {}
         self._durations: list[float] = []
+        # the playlist lines of every segment cut, kept for a stream without a window
+        self._listed = ""
         self._newest_asked = -1
         self._last_request = time.monotonic()
         # whether a player got the playlist with its end
@@ -171,12 +182,15 @@ class LiveHlsStream:
         if self._window is None:
             lines.append("#EXT-X-PLAYLIST-TYPE:EVENT")
         lines += ["#EXT-X-INDEPENDENT-SEGMENTS", f'#EXT-X-MAP:URI="{INIT_SEGMENT_NAME}"']
-        for index in range(first, count):
-            lines += [f"#EXTINF:{self._durations[index]:.6f},", f"{index}{SEGMENT_SUFFIX}"]
+        playlist = "\n".join(lines) + "\n"
+        if self._window is None:
+            playlist += self._listed
+        else:
+            playlist += "".join(self._listing(index) for index in range(first, count))
         if self.ended:
-            lines.append("#EXT-X-ENDLIST")
+            playlist += "#EXT-X-ENDLIST\n"
             self._end_listed = True
-        return "\n".join(lines) + "\n"
+        return playlist
 
     async def init_segment(self, connected: Callable[[], bool]) -> bytes | None:
         """
@@ -254,9 +268,19 @@ class LiveHlsStream:
         """
         index = len(self._durations)
         self._durations.append(fragment_samples(fragment) / self._sample_rate)
+        if self._window is None:
+            self._listed += self._listing(index)
         self._segments[index] = fragment
         self._trim()
         self._notify()
+
+    def _listing(self, index: int) -> str:
+        """
+        Return the playlist lines of a segment.
+
+        :param index: Number of the segment.
+        """
+        return f"#EXTINF:{self._durations[index]:.6f},\n{index}{SEGMENT_SUFFIX}\n"
 
     def _trim(self) -> None:
         """Give up the segments no player asks for any more."""
@@ -290,7 +314,7 @@ class LiveHlsStream:
         return (
             not self._closed
             and self._still_wanted()
-            and time.monotonic() - self._last_request < IDLE_TIMEOUT
+            and time.monotonic() - self._last_request < self._idle_timeout
         )
 
     async def _wait(

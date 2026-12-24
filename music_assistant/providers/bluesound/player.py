@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.config_entries import ConfigEntry
@@ -15,15 +16,15 @@ from pyblu.entities import Input, PairedPlayer, Preset
 from pyblu.errors import PlayerUnexpectedResponseError, PlayerUnreachableError
 
 from music_assistant.constants import (
-    CONF_ENTRY_ICY_METADATA_DEFAULT_FULL,
     MAIN_ZONE,
     PlaybackMethod,
+    PlaybackQuality,
     create_sample_rates_config_entry,
 )
 from music_assistant.helpers.player import served_duration
-from music_assistant.helpers.util import is_valid_mac_address
+from music_assistant.helpers.util import format_ip_for_url, is_valid_mac_address
 from music_assistant.models.player import DeviceInfo, PlayerMedia, PlayerSource
-from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
 from music_assistant.providers.bluesound.const import (
     END_OF_TRACK_POLL_INTERVAL,
     IDLE_POLL_INTERVAL,
@@ -63,7 +64,9 @@ class BluesoundPlayer(PlayerProtocol):
         self.discovery_info = discovery_info
         self.ip_address = ip_address
         self.connected: bool = True
-        self.client = BluosPlayer(self.ip_address, self.port, self.mass.http_session)
+        self.client = BluosPlayer(
+            format_ip_for_url(self.ip_address), self.port, self.mass.http_session
+        )
         # None until the player first answers a status call
         self.sync_status: SyncStatus | None = None
         self.status: Status
@@ -124,23 +127,42 @@ class BluesoundPlayer(PlayerProtocol):
         return True
 
     @property
-    def playback_methods(self) -> set[PlaybackMethod]:
-        """Return track by track, and the continuous stream for gapless playback and crossfade."""
-        return {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.CONTINUOUS}
-
-    @property
     def default_playback_method(self) -> PlaybackMethod:
         """Return track by track, which hands the player each track with its exact length."""
         return PlaybackMethod.TRACK_BY_TRACK
 
     @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return lossless compressed (FLAC), as not every BluOS player plays WAV."""
+        return PlaybackQuality.LOSSLESS_COMPRESSED
+
+    @property
     def playable_formats(self) -> list[PlayableFormat]:
-        """Return the codecs the player plays, with FLAC only on the continuous stream."""
-        formats = super().playable_formats
-        if self.flow_mode:
-            return formats
-        # a track in FLAC has no exact length up front, which BluOS needs
-        return [fmt for fmt in formats if fmt.codec != ContentType.FLAC]
+        """Return the codecs the player plays, with FLAC as an HLS or a plain stream."""
+        # FLAC has no exact length up front, which BluOS needs: as HLS a track declares it.
+        # BluOS hands a live HLS playlist to an ffmpeg that can not play it, so a stream
+        # without a length goes out as a plain stream
+        return [
+            replace(fmt, deliveries=(Delivery.HLS, Delivery.STREAM))
+            if fmt.codec == ContentType.FLAC
+            else fmt
+            for fmt in super().playable_formats
+        ]
+
+    @property
+    def synced_to(self) -> str | None:
+        """
+        Return the id of the player this player is synced to (sync leader).
+
+        If this player is not synced to another player (or is the sync leader itself),
+        this should return None.
+        If it is part of a (permanent) group, this should also return None.
+        """
+        if self.sync_status and (leader := self.sync_status.leader):
+            return cast("BluesoundPlayerProvider", self.provider).player_map.get(
+                (leader.ip, leader.port), None
+            )
+        return None
 
     async def setup(self) -> None:
         """Set up the player."""
@@ -156,7 +178,6 @@ class BluesoundPlayer(PlayerProtocol):
                 max_bit_depth=24,
                 safe_max_bit_depth=24,
             ),
-            CONF_ENTRY_ICY_METADATA_DEFAULT_FULL,
         ]
 
     async def disconnect(self) -> None:
@@ -325,6 +346,114 @@ class BluesoundPlayer(PlayerProtocol):
         """Poll the player at a short interval after it resumed or seeked by itself."""
         self._set_polling_dynamic()
 
+    async def update_attributes(self) -> None:
+        """Update the BluOS player attributes."""
+        self.logger.debug("updating %s attributes", self.protocol_id)
+        if self.dynamic_poll_count > 0:
+            self.dynamic_poll_count -= 1
+
+        try:
+            self.status = await self.client.status()
+            self._attr_available = True
+        except (PlayerUnreachableError, PlayerUnexpectedResponseError) as err:
+            self.logger.debug("Player %s status check failed: %s", self.name, err)
+            self._attr_available = False
+            self._attr_poll_interval = IDLE_POLL_INTERVAL
+            self.update_state()
+            return
+
+        if self.poll_state == POLL_STATE_DYNAMIC and self.dynamic_poll_count <= 0:
+            self.logger.debug("Changing bluos poll state from %s to static", self.poll_state)
+            self.poll_state = POLL_STATE_STATIC
+
+        self._attr_playback_state = self._resolve_playback_state()
+
+        # Update polling interval
+        if self.poll_state != POLL_STATE_DYNAMIC:
+            if self._attr_playback_state == PlaybackState.PLAYING:
+                self.logger.debug("Setting playback poll interval")
+                self._attr_poll_interval = (
+                    END_OF_TRACK_POLL_INTERVAL
+                    if self._nears_track_end()
+                    else PLAYBACK_POLL_INTERVAL
+                )
+            else:
+                self.logger.debug("Setting idle poll interval")
+                self._attr_poll_interval = IDLE_POLL_INTERVAL
+
+        self.sync_status = await self.client.sync_status()
+        self._attr_source_list = await self._get_bluesound_sources()
+
+        self._attr_name = self.sync_status.name
+
+        # Update timing
+        self._attr_elapsed_time = self.status.seconds
+        self._attr_elapsed_time_last_updated = time.time()
+
+        # Only allow volume reports when playing Bluesound as native input
+        # E.g. Airplay reports are on a different scale, causing volume jumps
+        if self.status.input_id is None:
+            if self.sync_status.volume == -1:
+                # -1 is fixed volume
+                self._attr_volume_level = 100
+            else:
+                self._attr_volume_level = self.sync_status.volume
+        self._attr_volume_muted = self.status.mute
+
+        self.logger.debug(
+            "Volume from sync_status: %s, from status: %s",
+            self.sync_status.volume,
+            self.status.volume,
+        )
+
+        provider = cast("BluesoundPlayerProvider", self.provider)
+        if not self.sync_status.leader:
+            # Player not grouped or player is group leader
+            if self.sync_status.followers:
+                self._attr_group_members = [
+                    provider.player_map[f.ip, f.port]
+                    for f in self.sync_status.followers
+                    if (f.ip, f.port) in provider.player_map
+                ]
+            else:
+                self._attr_group_members.clear()
+
+            self._resolve_source()
+            self._resolve_media()
+        else:
+            # Player has group leader
+            self._attr_group_members.clear()
+            leader = self.sync_status.leader
+            leader_protocol_id = provider.player_map.get((leader.ip, leader.port), None)
+            leader_player = (
+                self.mass.players.get_player_by_protocol(leader_protocol_id)
+                if leader_protocol_id
+                else None
+            )
+            self._attr_active_source = (
+                self.mass.player_queues.queue_id_for(leader_player.player_id)
+                if leader_player
+                else None
+            )
+
+        self.update_state()
+
+    async def select_source(self, source: str) -> None:
+        """
+        Handle SELECT SOURCE command on the player.
+
+        Will only be called if the PlayerFeature.SELECT_SOURCE is supported.
+
+        :param source: The source(id) to select, as defined in the source_list.
+        """
+        source_type, source_id = source.split("-", 1)
+        if source_type == "preset":
+            await self.client.load_preset(preset_id=int(source_id))
+        elif source_type == "input":
+            await self.client.play_url(source_id)
+        self._set_polling_dynamic()
+        self.update_state()
+
     def _resolve_source(self) -> None:
         """Check  PLAYER_SOURCE_MAP for known sources, otherwise create a new source."""
 
@@ -424,110 +553,6 @@ class BluesoundPlayer(PlayerProtocol):
             self._connecting_since = None
         return PLAYBACK_STATE_MAP[self.status.state]
 
-    async def update_attributes(self) -> None:
-        """Update the BluOS player attributes."""
-        self.logger.debug("updating %s attributes", self.protocol_id)
-        if self.dynamic_poll_count > 0:
-            self.dynamic_poll_count -= 1
-
-        try:
-            self.status = await self.client.status()
-            self._attr_available = True
-        except (PlayerUnreachableError, PlayerUnexpectedResponseError) as err:
-            self.logger.debug("Player %s status check failed: %s", self.name, err)
-            self._attr_available = False
-            self._attr_poll_interval = IDLE_POLL_INTERVAL
-            self.update_state()
-            return
-
-        if self.poll_state == POLL_STATE_DYNAMIC and self.dynamic_poll_count <= 0:
-            self.logger.debug("Changing bluos poll state from %s to static", self.poll_state)
-            self.poll_state = POLL_STATE_STATIC
-
-        self._attr_playback_state = self._resolve_playback_state()
-
-        # Update polling interval
-        if self.poll_state != POLL_STATE_DYNAMIC:
-            if self._attr_playback_state == PlaybackState.PLAYING:
-                self.logger.debug("Setting playback poll interval")
-                self._attr_poll_interval = (
-                    END_OF_TRACK_POLL_INTERVAL
-                    if self._nears_track_end()
-                    else PLAYBACK_POLL_INTERVAL
-                )
-            else:
-                self.logger.debug("Setting idle poll interval")
-                self._attr_poll_interval = IDLE_POLL_INTERVAL
-
-        self.sync_status = await self.client.sync_status()
-        self._attr_source_list = await self._get_bluesound_sources()
-
-        self._attr_name = self.sync_status.name
-
-        # Update timing
-        self._attr_elapsed_time = self.status.seconds
-        self._attr_elapsed_time_last_updated = time.time()
-
-        # Only allow volume reports when playing Bluesound as native input
-        # E.g. Airplay reports are on a different scale, causing volume jumps
-        if self.status.input_id is None:
-            if self.sync_status.volume == -1:
-                # -1 is fixed volume
-                self._attr_volume_level = 100
-            else:
-                self._attr_volume_level = self.sync_status.volume
-        self._attr_volume_muted = self.status.mute
-
-        self.logger.debug(
-            "Volume from sync_status: %s, from status: %s",
-            self.sync_status.volume,
-            self.status.volume,
-        )
-
-        provider = cast("BluesoundPlayerProvider", self.provider)
-        if not self.sync_status.leader:
-            # Player not grouped or player is group leader
-            if self.sync_status.followers:
-                self._attr_group_members = [
-                    provider.player_map[f.ip, f.port]
-                    for f in self.sync_status.followers
-                    if (f.ip, f.port) in provider.player_map
-                ]
-            else:
-                self._attr_group_members.clear()
-
-            self._resolve_source()
-            self._resolve_media()
-        else:
-            # Player has group leader
-            self._attr_group_members.clear()
-            leader = self.sync_status.leader
-            leader_protocol_id = provider.player_map.get((leader.ip, leader.port), None)
-            leader_player = (
-                self.mass.players.get_player_by_protocol(leader_protocol_id)
-                if leader_protocol_id
-                else None
-            )
-            self._attr_active_source = leader_player.player_id if leader_player else None
-
-        self.update_state()
-
-    async def select_source(self, source: str) -> None:
-        """
-        Handle SELECT SOURCE command on the player.
-
-        Will only be called if the PlayerFeature.SELECT_SOURCE is supported.
-
-        :param source: The source(id) to select, as defined in the source_list.
-        """
-        source_type, source_id = source.split("-", 1)
-        if source_type == "preset":
-            await self.client.load_preset(preset_id=int(source_id))
-        elif source_type == "input":
-            await self.client.play_url(source_id)
-        self._set_polling_dynamic()
-        self.update_state()
-
     async def _get_bluesound_sources(self, timeout: float | None = None) -> list[PlayerSource]:
         """
         Resolve Bluesound presets and inputs to MA PlayerSource.
@@ -613,18 +638,3 @@ class BluesoundPlayer(PlayerProtocol):
         self.dynamic_poll_count = poll_count
         # sub-second interval for dynamic polling; base attr is typed int
         self._attr_poll_interval = poll_interval  # type: ignore[assignment]
-
-    @property
-    def synced_to(self) -> str | None:
-        """
-        Return the id of the player this player is synced to (sync leader).
-
-        If this player is not synced to another player (or is the sync leader itself),
-        this should return None.
-        If it is part of a (permanent) group, this should also return None.
-        """
-        if self.sync_status and (leader := self.sync_status.leader):
-            return cast("BluesoundPlayerProvider", self.provider).player_map.get(
-                (leader.ip, leader.port), None
-            )
-        return None

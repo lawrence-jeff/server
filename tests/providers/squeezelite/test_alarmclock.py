@@ -342,6 +342,7 @@ def _handler(model: str | None, stored: dict[Any, Any] | None = None) -> Any:
     handler._device_reports = DeviceReports()
     handler.mass = _mass(stored)
     handler.mass.players.get_player_id_of_protocol.return_value = None
+    handler.mass.player_queues.queue_id_for.side_effect = lambda player_id: player_id
     capabilities = {"Model": model} if model else {}
     player = SimpleNamespace(_capabilities=capabilities)
     cli = MagicMock()
@@ -485,7 +486,9 @@ def _sounding_handler(preset: str | None, volume: int = 30) -> Any:
         get_player_id_of_protocol=lambda _id: None,
     )
     handler.mass.player_queues = SimpleNamespace(
-        play_media=AsyncMock(), get_active_queue=lambda _id: None
+        play_media=AsyncMock(),
+        get_active_queue=lambda _id: None,
+        queue_id_for=lambda player_id: player_id,
     )
     handler._alarm_volume_before = {}
     return handler

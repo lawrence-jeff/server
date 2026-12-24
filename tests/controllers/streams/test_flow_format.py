@@ -237,6 +237,29 @@ async def test_select_pcm_format_keeps_mono_source_mono() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("dsp_stage", "content_type"),
+    [(True, ContentType.PCM_F32LE), (False, ContentType.PCM_S16LE)],
+)
+async def test_select_pcm_format_uses_f32_for_the_dsp_stage_while_the_dsp_is_live(
+    dsp_stage: bool, content_type: ContentType
+) -> None:
+    """Only a stream that can get the DSP stage gets float headroom while the DSP is live."""
+    audio = _make_streams_audio()
+    audio.mass.loop.time = MagicMock(return_value=1000.0)  # type: ignore[method-assign]
+    player = _make_player(supported=[(44100, 16), (48000, 24)])
+    player.player.player_id = "player-1"
+    audio.mark_dsp_live("player-1")
+    streamdetails = _make_streamdetails(sample_rate=44100, bit_depth=16)
+
+    fmt = await audio.select_pcm_format(
+        player, streamdetails, crossfade_enabled=False, dsp_stage=dsp_stage
+    )
+
+    assert fmt.content_type == content_type
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("source_rate", "expected"),
     [(44100, 44100), (48000, 48000), (96000, 48000), (22050, 44100)],
     ids=["supported", "highest-supported", "above-every-rate", "below-every-rate"],
@@ -403,13 +426,6 @@ def test_needs_restart_radio_always_breaks() -> None:
     assert audio._flow_stream_needs_restart(track) is True
 
 
-def test_needs_restart_audio_source_breaks() -> None:
-    """Live AUDIO_SOURCE items break out so the controller can use single-item streaming."""
-    audio = _make_streams_audio()
-    track = _make_queue_track(rate=44100, media_type=MediaType.AUDIO_SOURCE)
-    assert audio._flow_stream_needs_restart(track) is True
-
-
 def test_needs_restart_not_for_a_track_of_another_format() -> None:
     """A track at another sample rate or bit depth does not end the flow."""
     audio = _make_streams_audio()
@@ -439,10 +455,10 @@ async def test_flow_stream_plays_later_tracks_in_its_own_format(
     assert formats == [pcm_format] * 3
 
 
-@pytest.mark.parametrize("media_type", [MediaType.RADIO, MediaType.AUDIO_SOURCE])
+@pytest.mark.parametrize("media_type", [MediaType.RADIO])
 @pytest.mark.asyncio
 async def test_flow_stream_ends_before_a_live_item(media_type: MediaType) -> None:
-    """A flow stream ends before a radio station or a live source in the queue."""
+    """A flow stream ends before a radio station."""
     pcm_format = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
     items = [
         _flow_item("0", 44100, 16),
@@ -466,6 +482,9 @@ def _make_streams_audio() -> StreamsAudio:
     # individual tests opt back in via smartfades or volume normalization.
     audio.mass.config.get_player_dsp_config = MagicMock(  # type: ignore[method-assign]
         return_value=MagicMock(enabled=False)
+    )
+    audio.mass.room_correction.playing_profile = MagicMock(  # type: ignore[method-assign]
+        return_value=None
     )
     return audio
 

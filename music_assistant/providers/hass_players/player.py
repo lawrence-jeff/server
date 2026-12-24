@@ -18,9 +18,9 @@ from music_assistant_models.media_items import MediaItemImage
 
 from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
-    CONF_ENTRY_ENABLE_ICY_METADATA_HIDDEN,
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
     MASS_LOGO_ONLINE,
+    IcyMetadata,
     PlaybackQuality,
 )
 from music_assistant.helpers.datetime import from_iso_string
@@ -170,6 +170,11 @@ class HomeAssistantPlayer(PlayerProtocol):
         return self._esphome_codec() is not None
 
     @property
+    def default_icy_metadata(self) -> IcyMetadata | None:
+        """Return None for an ESPHome media player, which has no use for it."""
+        return None if self._esphome_codec() is not None else super().default_icy_metadata
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         if (codec := self._esphome_codec()) is not None:
@@ -185,9 +190,6 @@ class HomeAssistantPlayer(PlayerProtocol):
             or self._has_native_duplicate()
         ):
             base_entries.append(CONF_ENTRY_WARN_HASS_INTEGRATION)
-        if self._esphome_codec() is not None:
-            # optimized config for new ESPHome mediaplayer
-            return [*base_entries, CONF_ENTRY_ENABLE_ICY_METADATA_HIDDEN]
         return base_entries
 
     async def play(self) -> None:
@@ -395,7 +397,9 @@ class HomeAssistantPlayer(PlayerProtocol):
         # Update player supported features for PAUSE and NEXT_PREVIOUS
         if MediaPlayerEntityFeature.PAUSE in hass_supported_features:
             self._attr_supported_features.add(PlayerFeature.PAUSE)
-        else:
+        elif self._attr_playback_state != PlaybackState.PAUSED:
+            # some entities (e.g. a DLNA renderer) stop offering pause while they are
+            # paused; keep the pause they offered before, so a play unpauses them
             self._attr_supported_features.discard(PlayerFeature.PAUSE)
 
         has_next_prev = (
@@ -410,7 +414,7 @@ class HomeAssistantPlayer(PlayerProtocol):
         # Update the External source capabilities
         for source in self._attr_source_list:
             if source.id == "External":
-                source.can_play_pause = MediaPlayerEntityFeature.PAUSE in hass_supported_features
+                source.can_play_pause = PlayerFeature.PAUSE in self._attr_supported_features
                 source.can_next_previous = has_next_prev
                 source.can_seek = MediaPlayerEntityFeature.SEEK in hass_supported_features
                 break

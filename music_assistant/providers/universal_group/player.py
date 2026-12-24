@@ -523,6 +523,49 @@ class UniversalGroupPlayer(PlayerProtocol):
                 await self.mass.players._handle_cmd_stop(player_id)
         self.update_state()
 
+    def lets_out_for_announcement(self, player_id: str) -> bool:
+        """
+        Return whether this group plays on without a member while that plays an announcement.
+
+        It does while another member plays its stream: the group keeps the member, and plays
+        its stream on it again afterwards.
+
+        :param player_id: Id of the member.
+        """
+        return (
+            self.stream is not None
+            and not self.stream.done
+            and player_id in self._attr_group_members
+            and any(
+                member.player_id != player_id and member.playback_state == PlaybackState.PLAYING
+                for member in self._stream_members()
+            )
+        )
+
+    async def take_out_for_announcement(self, player_id: str) -> None:
+        """
+        Stop the stream of this group on a member, while the other members play on.
+
+        :param player_id: Id of the member.
+        """
+        # Use internal handler to get protocol selection and avoid redirect
+        await self.mass.players._handle_cmd_stop(player_id)
+
+    async def take_back_after_announcement(self, player_id: str) -> None:
+        """
+        Play the stream of this group on a member again after its announcement.
+
+        :param player_id: Id of the member.
+        """
+        if (
+            self.stream is None
+            or self.stream.done
+            or player_id not in self._attr_group_members
+            or (member := self.mass.players.get_player(player_id)) is None
+        ):
+            return
+        await self._play_media_on_member(player_id, self._member_media(member))
+
     async def poll(self) -> None:
         """Poll player for state updates."""
         self._set_attributes()
@@ -579,7 +622,7 @@ class UniversalGroupPlayer(PlayerProtocol):
             ),
             media_type=MediaType.FLOW_STREAM,
             title=self.display_name,
-            source_id=group_player_id,
+            source_id=self.mass.player_queues.queue_id_for(group_player_id),
             queue_session_id=self.stream.session_id,
             custom_data={
                 "ugp_player_id": group_player_id,
@@ -744,13 +787,14 @@ class UniversalGroupPlayer(PlayerProtocol):
         if self.stream is None or (group_player := self.player) is None:
             return []
         group_player_id = group_player.player_id
+        group_queue_id = self.mass.player_queues.queue_id_for(group_player_id)
         # use state properties (not raw attributes) to account for protocol propagation.
         # The group no longer holds a member once its stream has ended, but a member that
         # still plays the end of it still has the group as its source.
         return [
             member
             for member in self.mass.players.iter_group_members(group_player)
-            if group_player_id in (member.active_group, member.active_source)
+            if member.active_group == group_player_id or member.active_source == group_queue_id
         ]
 
     def _members_playback_state(self, members: list[Player]) -> PlaybackState:

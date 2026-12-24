@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -20,6 +20,7 @@ from music_assistant_models.helpers import set_global_cache_values
 from music_assistant_models.media_items import (
     Album,
     Artist,
+    MediaItemMetadata,
     ProviderMapping,
     Track,
     UniqueList,
@@ -29,8 +30,10 @@ from music_assistant.controllers.music.constants import MATCH_SEARCH_LIMIT
 from music_assistant.controllers.music.media.albums import AlbumsController
 from music_assistant.helpers.compare import AlbumMatchEvidence
 from music_assistant.providers.musicbrainz.models import (
+    MusicBrainzBarcodeRelease,
     MusicBrainzRelation,
     MusicBrainzRelease,
+    MusicBrainzReleaseGroup,
     MusicBrainzUrl,
 )
 
@@ -41,6 +44,7 @@ if TYPE_CHECKING:
 
 MB_ALBUM_ID = "11111111-1111-1111-1111-111111111111"
 SPOTIFY_ALBUM_URL = "https://open.spotify.com/album/7eyQXxuf2nGj9d2367Gi5f"
+DEEZER_ALBUM_URL = "https://www.deezer.com/album/302127"
 BASE_BARCODE = "888072439412"
 OTHER_BARCODE = "075678643224"
 THIRD_BARCODE = "093624912514"
@@ -257,8 +261,6 @@ def _harness(
     registry.update(provider_registry or {})
 
     def _get_provider(domain: str, return_unavailable: bool = False) -> object | None:
-        if domain == "musicbrainz":
-            return musicbrainz
         provider = registry.get(domain)
         if provider is None:
             return None
@@ -266,6 +268,8 @@ def _harness(
 
     mass = Mock()
     mass.metadata.link_providers_via_musicbrainz = True
+    mass.metadata.musicbrainz = musicbrainz
+    mass.provider_proxy.active = False
     mass.get_provider = Mock(side_effect=_get_provider)
     mass.music.providers = list(providers)
     ctrl = AlbumsController.__new__(AlbumsController)
@@ -634,6 +638,8 @@ async def test_match_providers_visits_a_matched_domain_once() -> None:
 def _musicbrainz_release(*urls: str) -> Mock:
     """Return a mock MusicBrainz provider resolving every album to a release linked to the URLs."""
     musicbrainz = Mock()
+    musicbrainz.aggregate_answer = Mock(return_value=nullcontext())
+    musicbrainz.digital_edition = AsyncMock(return_value=None)
     musicbrainz.resolve_release = AsyncMock(
         return_value=MusicBrainzRelease(
             id=MB_ALBUM_ID,
@@ -663,14 +669,102 @@ async def test_match_providers_links_musicbrainz_providers_before_searching() ->
             search_results=[], provider_items={}, musicbrainz=musicbrainz, providers=providers
         ) as harness,
         patch.multiple(
-            harness.ctrl, link_musicbrainz_mappings=link, _match_provider=match_provider
+            harness.ctrl,
+            link_musicbrainz_mappings=link,
+            _match_provider=match_provider,
+            get_library_album_tracks=AsyncMock(return_value=[]),
         ),
     ):
         await harness.ctrl.match_providers(base)
 
-    musicbrainz.resolve_release.assert_awaited_once_with(base)
+    musicbrainz.resolve_release.assert_awaited_once_with(base, explicit=False)
     link.assert_awaited_once_with(base, [SPOTIFY_ALBUM_URL])
     assert [call.args[1].instance_id for call in match_provider.await_args_list] == ["deezer_1"]
+
+
+async def test_match_providers_links_the_digital_edition_after_the_release() -> None:
+    """With the proxy on, the release group's digital edition links what the release does not."""
+    base = _library_album()
+    musicbrainz = _musicbrainz_release(SPOTIFY_ALBUM_URL)
+    musicbrainz.digital_edition = AsyncMock(
+        return_value=MusicBrainzBarcodeRelease(
+            id="22222222-2222-2222-2222-222222222222",
+            release_group=MusicBrainzReleaseGroup(
+                id="33333333-3333-3333-3333-333333333333", title="( )"
+            ),
+            relations=[
+                MusicBrainzRelation(type="free streaming", url=MusicBrainzUrl(resource=url))
+                for url in (DEEZER_ALBUM_URL,)
+            ],
+        )
+    )
+    providers = [_streaming_provider("spotify_1"), _streaming_provider("deezer_1")]
+    link = AsyncMock(
+        side_effect=[
+            [
+                ProviderMapping(
+                    item_id="s1", provider_domain="spotify", provider_instance="spotify_1"
+                )
+            ],
+            [ProviderMapping(item_id="d1", provider_domain="deezer", provider_instance="deezer_1")],
+        ]
+    )
+    match_provider = AsyncMock(return_value=[])
+    db_tracks = [
+        Mock(metadata=MediaItemMetadata(explicit=False)),
+        Mock(metadata=MediaItemMetadata(explicit=True)),
+    ]
+    with (
+        _harness(
+            search_results=[], provider_items={}, musicbrainz=musicbrainz, providers=providers
+        ) as harness,
+        patch.multiple(
+            harness.ctrl,
+            link_musicbrainz_mappings=link,
+            _match_provider=match_provider,
+            get_library_album_tracks=AsyncMock(return_value=db_tracks),
+        ),
+    ):
+        cast("Mock", harness.ctrl.mass).provider_proxy.active = True
+        await harness.ctrl.match_providers(base)
+
+    musicbrainz.resolve_release.assert_awaited_once_with(base, explicit=True)
+    musicbrainz.digital_edition.assert_awaited_once_with(
+        musicbrainz.resolve_release.return_value, 2, explicit=True
+    )
+    musicbrainz.aggregate_answer.assert_called_once_with(
+        MediaType.ALBUM, musicbrainz.aggregate_evidence.return_value
+    )
+    assert [call.args[1] for call in link.await_args_list] == [
+        [SPOTIFY_ALBUM_URL],
+        [DEEZER_ALBUM_URL],
+    ]
+    match_provider.assert_not_awaited()
+
+
+async def test_match_providers_has_no_edition_step_with_the_proxy_off() -> None:
+    """With the proxy off only the album's own release is looked up."""
+    musicbrainz = _musicbrainz_release(SPOTIFY_ALBUM_URL)
+    base = _library_album()
+    library_tracks = AsyncMock(return_value=[Mock(metadata=MediaItemMetadata(explicit=True))])
+    with (
+        _harness(
+            search_results=[],
+            provider_items={},
+            musicbrainz=musicbrainz,
+            providers=[_streaming_provider("spotify_1")],
+        ) as harness,
+        patch.multiple(
+            harness.ctrl,
+            link_musicbrainz_mappings=AsyncMock(return_value=[]),
+            _match_provider=AsyncMock(return_value=[]),
+            get_library_album_tracks=library_tracks,
+        ),
+    ):
+        await harness.ctrl.match_providers(base)
+
+    musicbrainz.resolve_release.assert_awaited_once_with(base, explicit=True)
+    musicbrainz.digital_edition.assert_not_awaited()
 
 
 async def test_match_providers_searches_every_provider_with_linking_disabled() -> None:
@@ -1194,9 +1288,8 @@ async def test_musicbrainz_skipped_without_a_configured_provider() -> None:
 def _mb_evidence_ctrl(musicbrainz: Mock) -> AlbumsController:
     """Return a bare controller wired to a mock MusicBrainz provider."""
     mass = Mock()
-    mass.get_provider = Mock(
-        side_effect=lambda domain: musicbrainz if domain == "musicbrainz" else None
-    )
+    mass.metadata.musicbrainz = musicbrainz
+    mass.get_provider = Mock(return_value=None)
     ctrl = AlbumsController.__new__(AlbumsController)
     ctrl.logger = logging.getLogger("test.albums.mb")
     ctrl.mass = mass
@@ -1319,11 +1412,10 @@ def _insert_harness(
     registry = {"tidal_1": _loaded_provider("tidal_1"), "spotify_1": incoming_provider}
 
     def _get_provider(instance: str, **_kwargs: object) -> object:
-        if instance == "musicbrainz":
-            return musicbrainz
         return registry.get(instance)
 
     mass = Mock()
+    mass.metadata.musicbrainz = musicbrainz
     mass.get_provider = Mock(side_effect=_get_provider)
     ctrl = AlbumsController.__new__(AlbumsController)
     ctrl.logger = logging.getLogger("test.albums.insert")

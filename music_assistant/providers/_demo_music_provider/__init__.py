@@ -29,8 +29,9 @@ constants.py and provider.py. Other often used files are helpers.py, parsers.py 
 streaming.py
 
 Optional, but strongly desired, are icon.svg and icon_monochrome.svg files that will be used
-as the icon for the provider in the UI, but if this is not possible then we also support
-a material design icon in the manifest.json file.
+as the icon for the provider in the UI (plus icon_dark.svg when icon.svg does not read on a
+dark background), but if this is not possible then we also support a material design icon
+in the manifest.json file.
 
 IMPORTANT NOTE:
 We strongly recommend developing on either macOS or Linux and start your development
@@ -108,7 +109,8 @@ SUPPORTED_FEATURES = {
     # see the ProviderFeature enum for all available features
     # the 'provides' of manifest.json lists the media types a user looks for the provider
     # under, for discovery only, before the provider is loaded; these features decide what
-    # it does. leave out what depends on the config or account.
+    # it does. leave out what depends on the account; a provider the user points at one kind
+    # of content (such as a folder of music or audiobooks) lists every kind it can be set up for.
 }
 
 
@@ -427,6 +429,8 @@ class MyDemoMusicprovider(MusicProvider):
         # Mandatory only if you reported ARTIST_ALBUMS in the supported_features.
         # NOTE: When the API pages through the discography, stop at ARTIST_ALBUMS_LIMIT
         # releases (music_assistant.models.music_provider) to keep the request count bounded.
+        # To let someone scroll on through a longer discography (newest first), also override
+        # get_artist_albums_page, which returns a page and the token of the next one.
         # NOTE: Because this is often static data, it is advised to apply caching here
         # to avoid too many calls to the provider's API.
         # You can use the @use_cache decorator from music_assistant.controllers.cache
@@ -847,7 +851,10 @@ class MyDemoMusicprovider(MusicProvider):
         #         name="New Releases",
         #         translation_key="new_releases",
         #         icon="mdi-album",
+        #         enabled_by_default=False,
         #     )
+        # A row is off by default: turning a row on for every user needs the
+        # core team's agreement, so a new row stays off (enabled_by_default=False).
         # Keep each row's item_id STABLE across calls and releases: the frontend
         # stores user preferences (such as which rows are enabled) keyed on it.
         # This method must be fast: do NOT perform any backend/network calls here.
@@ -882,6 +889,16 @@ class MyDemoMusicprovider(MusicProvider):
         # If you use the RecommendationPayloadMixin (see get_recommendations),
         # serve this method from _recommendation_items_from_payload(item_id) instead.
         return UniqueList()
+
+    async def get_library_sync_marker(self, media_type: MediaType) -> str | None:
+        """Return a marker of the library listing of the given media type."""
+        # Optional: return a cheap marker of your library listing (a single request), for
+        # example its total combined with the id of the newest item. It must change whenever
+        # the listing changes. A scheduled sync skips a media type whose marker did not change
+        # since its last complete sync; a full sync still runs at least once a week.
+        # Return None (the default) when your provider cannot tell a change cheaply:
+        # every sync then runs in full.
+        return None
 
     async def sync_library(self, media_type: MediaType) -> None:
         """Run library sync for this provider."""

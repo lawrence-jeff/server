@@ -26,6 +26,7 @@ from music_assistant.models.player_protocol import (
 )
 from music_assistant.providers.sendspin import announce
 from music_assistant.providers.sendspin.announce_overlay import AnnouncementOverlay
+from music_assistant.providers.sendspin.bridge_role import BridgePlayerRole
 from music_assistant.providers.sendspin.player import SendspinPlayer
 
 if TYPE_CHECKING:
@@ -42,6 +43,8 @@ ANNOUNCE_DATA = {
 # server-clock time the fake session starts an announcement at
 START_US = 50_000_000
 CLIP_SECONDS = 2.0
+
+pytestmark = pytest.mark.usefixtures("virtual_clock")
 
 
 class _FakeSession:
@@ -123,6 +126,24 @@ def _client(*, timed_clear: bool = True, family: str = "player") -> MagicMock:
     return client
 
 
+def _bridge_client(*, takes_timed_clears: bool) -> MagicMock:
+    """
+    Build the Sendspin client of a bridged player, with the role every bridge has.
+
+    :param takes_timed_clears: Whether its bridge takes a clear of the audio from a time
+        on, as the AirPlay bridge does and the squeezelite and Chromecast bridges do not.
+    """
+    role = BridgePlayerRole(client=MagicMock())
+    role.setup_audio_requirements()
+    if takes_timed_clears:
+        role.take_timed_clears(MagicMock(), lambda: 2550)
+    client = MagicMock(active_roles=[role])
+    client.roles_by_family = MagicMock(
+        side_effect=lambda asked: [role] if asked == "player" else []
+    )
+    return client
+
+
 def _provider(now_us: Callable[[], int] = lambda: START_US - 2_000_000) -> MagicMock:
     provider = MagicMock()
     provider.server_api.clock.now_us = now_us
@@ -157,8 +178,7 @@ def _make_player(
     player.player.volume_level = volume_level
     player.player.volume_control = "native"
     # the volume of the player is that of its Sendspin client
-    player.player.volume_control_for_output = MagicMock(return_value="native")
-    player.player.own_protocol = player
+    player.player.output_owns_volume = MagicMock(return_value=True)
     player.player.attached_protocols = {name: player}
     player.player.logger = player.logger
     player.session_players = MagicMock(return_value=[player])
@@ -298,14 +318,69 @@ def test_member_of_a_session_only_mixes_when_its_group_announces() -> None:
     assert announce.announcement_session(member) is None
 
 
-def test_no_offer_with_a_bridged_player_in_the_session() -> None:
-    """A bridged player takes no timed clear at all, and announces through its own output."""
+def test_no_offer_with_a_bridged_player_that_takes_no_timed_clear_in_the_session() -> None:
+    """A squeezelite or Chromecast bridge only takes a clear of all its audio."""
     session = _FakeSession()
-    player = _make_player("solo", session, _mass(_render()), _provider())
-    player.api.group.clients = [_client(), _client(timed_clear=False)]
+    mass = _mass(_render())
+    member, bridged = _make_group(session, mass, _provider(), "one", "two")
+    for player in (member, bridged):
+        player.api.group.clients = [_client(), _bridge_client(takes_timed_clears=False)]
+
+    assert not announce.offers_announcement(member)
+    assert not announce.offers_announcement(bridged)
+    assert announce.announcement_session(member) is None
+
+
+def test_group_with_a_bridged_player_that_takes_timed_clears_gets_the_mix() -> None:
+    """An AirPlay speaker in a group that announces plays the mix of its session too."""
+    session = _FakeSession()
+    mass = _mass(_render())
+    member, bridged = _make_group(session, mass, _provider(), "one", "two")
+    for player in (member, bridged):
+        player.api.group.clients = [_client(), _bridge_client(takes_timed_clears=True)]
+
+    assert announce.offers_announcement(member)
+    assert announce.offers_announcement(bridged)
+    assert announce.announcement_session(bridged) is cast("Any", session)
+
+
+def test_bridged_player_that_plays_alone_leaves_the_announcement_to_the_protocol_it_rides_on() -> (
+    None
+):
+    """
+    A bridged player alone in its session announces through the protocol under its bridge.
+
+    That protocol mixes the clip into the audio it sends, which starts sooner than the mix
+    of the session. The session mixes it when that protocol does not, and for a group that
+    announces, whose members play the clip together.
+    """
+    session = _FakeSession()
+    mass = _mass(_render())
+    player = _make_player("bridged", session, mass, _provider())
+    player.api.group.clients = [_bridge_client(takes_timed_clears=True)]
+    underlying = MagicMock(supported_features={PlayerFeature.PLAY_ANNOUNCEMENT})
+    player.underlying_protocol_id = "airplay"
+    player.player.attached_protocols["airplay"] = underlying
 
     assert not announce.offers_announcement(player)
     assert announce.announcement_session(player) is None
+
+    underlying.supported_features = set()
+    assert announce.offers_announcement(player)
+
+    underlying.supported_features = {PlayerFeature.PLAY_ANNOUNCEMENT}
+    _announce_on_group(mass, player)
+    assert announce.offers_announcement(player)
+    assert announce.announcement_session(player) is cast("Any", session)
+
+
+def test_player_that_is_no_bridge_mixes_the_announcement_itself() -> None:
+    """A Sendspin client rides on no other protocol, so its session mixes the clip."""
+    session = _FakeSession()
+    player = _make_player("solo", session, _mass(_render()), _provider())
+    player.underlying_protocol_id = None
+
+    assert announce.offers_announcement(player)
 
 
 def test_no_mix_when_another_audio_role_takes_no_timed_clear() -> None:
@@ -943,7 +1018,7 @@ async def test_volume_through_another_control_is_not_made_up_for_or_sent_early(
     player = _make_player(
         "solo", session, mass, _provider(), volume_level=20, output_delay_us=5_000_000
     )
-    player.player.volume_control_for_output = MagicMock(return_value="media_player.amplifier")
+    player.player.output_owns_volume = MagicMock(return_value=False)
     events = _record_timeline(monkeypatch, mass)
 
     await announce.play_announcement(player, _announcement(), 50)
@@ -963,7 +1038,3 @@ async def test_volume_through_another_control_is_not_made_up_for_or_sent_early(
     music = np.full(48000 * 2, 0.5, dtype=np.float32).tobytes()
     mixed = np.frombuffer(overlay.mix(music, 500_000, PCM_FORMAT), dtype="<f4")
     assert mixed[0] == pytest.approx(0.5 * 10 ** (ANNOUNCEMENT_DUCK_DB / 20) + 0.25, abs=1e-6)
-    # neither does the native volume of a device this client is only an output of
-    player.player.volume_control_for_output = MagicMock(return_value="native")
-    player.player.own_protocol = MagicMock()
-    assert announce._volume_gain(player, 50) == 1.0

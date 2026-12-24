@@ -31,7 +31,9 @@ from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     CONF_SAMPLE_RATES,
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
+    IcyMetadata,
     PlaybackMethod,
+    PlaybackQuality,
 )
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player_protocol import (
@@ -395,6 +397,31 @@ class RaumfeldPlayer(PlayerProtocol):
         # its own stream there is a gap between tracks, but the Raumfeld app then shows each
         # track's own elapsed time and duration.
         return PlaybackMethod.CONTINUOUS
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        # The base default is the highest level the player offers, which is uncompressed
+        # audio. Raumfeld plays the queue as one continuous flow stream by default (see
+        # default_playback_method), so a WAV stream carries its format only in the single
+        # header at the very start of the whole queue. A room joining a running zone hooks
+        # into the host's relay mid-stream, never sees that header, and plays the headerless
+        # PCM as noise - and does not recover until the flow restarts. With flow mode off the
+        # damage is limited (each track is its own file with its own header, so a joiner
+        # recovers at the next track), but flow is the default. FLAC frames are
+        # self-describing, so a joiner locks on cleanly regardless - hence lossless
+        # compressed, not uncompressed.
+        return PlaybackQuality.LOSSLESS_COMPRESSED
+
+    @property
+    def default_icy_metadata(self) -> IcyMetadata:
+        """Return basic: the Raumfeld app follows the titles in the continuous stream."""
+        # The stream never changes - it is one flow for the whole queue - so the ICY
+        # StreamTitle, which the host parses out of the relayed stream, is how the Raumfeld
+        # app follows the title of each track. "basic" rather than "full": the cover link
+        # "full" adds (StreamURL) is not used by the Raumfeld app, and "full" writes the
+        # stream in large blocks that a zone can run dry on at a track change.
+        return IcyMetadata.BASIC
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return the player-specific config entries (sample-rate / bit-depth options)."""
@@ -1664,7 +1691,7 @@ class RaumfeldPlayer(PlayerProtocol):
             if (
                 player is not None
                 and queue is not None
-                and queue.queue_id == player.player_id
+                and queue.queue_id == self.mass.player_queues.queue_id_for(player.player_id)
                 and queue.state != PlaybackState.IDLE
             ):
                 # The other rooms play on in a zone of their own, from this room's queue.
@@ -2705,7 +2732,11 @@ class RaumfeldPlayer(PlayerProtocol):
     @property
     def _queue_id(self) -> str | None:
         """Return the id of the queue of the player this room is attached to."""
-        return self.player.player_id if self.player is not None else None
+        return (
+            self.mass.player_queues.queue_id_for(self.player.player_id)
+            if self.player is not None
+            else None
+        )
 
     def _queue_is_source(self) -> bool:
         """Return whether the active source is the queue of this room's player."""

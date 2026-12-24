@@ -1,7 +1,7 @@
 """
 Tests for a Bluesound player that plays a queue track by track.
 
-Each track is a WAV file with its exact length, which BluOS needs, and the player is polled
+Each track goes out with its exact length, which BluOS needs, and the player is polled
 every second near the end of a track so the queue starts the next one without a long silence.
 """
 
@@ -18,6 +18,7 @@ from music_assistant.constants import CONF_PLAYBACK_METHOD, CONF_PLAYBACK_QUALIT
 from music_assistant.constants import PlaybackQuality as Quality
 from music_assistant.controllers.config.players import create_playback_quality_config_entry
 from music_assistant.models.player import PlayerMedia
+from music_assistant.models.player_protocol import Delivery
 from music_assistant.providers.bluesound.const import (
     END_OF_TRACK_POLL_INTERVAL,
     MAX_CONNECTING_POLLS,
@@ -134,30 +135,32 @@ async def _poll(player: BluesoundPlayer, state: str, seconds: float, url: str) -
     return player._attr_playback_state
 
 
-async def test_a_new_player_plays_track_by_track_in_wav(scenario: Scenario) -> None:
-    """A player without settings plays each track on its own, as an uncompressed WAV file."""
+async def test_a_new_player_plays_track_by_track_in_flac(scenario: Scenario) -> None:
+    """A player without settings plays each track on its own, in FLAC."""
     protocol = await _register(scenario)
 
     assert protocol.playback_methods == {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.CONTINUOUS}
     assert protocol.playback_method == PlaybackMethod.TRACK_BY_TRACK
-    assert protocol.output_codec == ContentType.WAV
+    assert protocol.output_codec == ContentType.FLAC
 
 
-async def test_flac_is_offered_on_the_continuous_stream_only(scenario: Scenario) -> None:
-    """The settings list FLAC as unavailable while the player plays track by track."""
+async def test_flac_is_offered_with_every_playback_method(scenario: Scenario) -> None:
+    """FLAC goes out as HLS, which gives a track its exact length, or else as a stream."""
     protocol = await _register(scenario)
 
     def disabled_levels() -> set[str]:
         entry = create_playback_quality_config_entry(protocol)
         return {str(option.value) for option in entry.options if option.disabled}
 
-    assert disabled_levels() == {Quality.LOSSLESS_COMPRESSED.value}
+    assert disabled_levels() == set()
+    assert protocol.deliveries_for(ContentType.FLAC) == (Delivery.HLS, Delivery.STREAM)
     await _save(scenario, {CONF_PLAYBACK_METHOD: PlaybackMethod.CONTINUOUS.value})
     assert disabled_levels() == set()
+    assert protocol.deliveries_for(ContentType.FLAC) == (Delivery.HLS, Delivery.STREAM)
 
 
-async def test_a_stored_flac_choice_plays_wav_track_by_track(scenario: Scenario) -> None:
-    """FLAC picked for the continuous stream falls back to WAV once a track plays on its own."""
+async def test_a_stored_flac_choice_plays_flac_track_by_track(scenario: Scenario) -> None:
+    """FLAC picked for the continuous stream stays FLAC once a track plays on its own."""
     protocol = await _register(scenario)
     await _save(
         scenario,
@@ -170,7 +173,7 @@ async def test_a_stored_flac_choice_plays_wav_track_by_track(scenario: Scenario)
 
     await _save(scenario, {CONF_PLAYBACK_METHOD: PlaybackMethod.TRACK_BY_TRACK.value})
 
-    assert (continuous_codec, protocol.output_codec) == (ContentType.FLAC, ContentType.WAV)
+    assert (continuous_codec, protocol.output_codec) == (ContentType.FLAC, ContentType.FLAC)
     assert protocol.live_sources_can_follow_playback_quality
 
 
@@ -178,8 +181,9 @@ async def test_a_wav_track_is_served_as_a_file(scenario: Scenario) -> None:
     """A track of the queue goes to the player as a file, which declares its exact length."""
     protocol = await _register(scenario)
     assert protocol.player is not None
+    await _save(scenario, {CONF_PLAYBACK_QUALITY: Quality.LOSSLESS_UNCOMPRESSED.value})
     queue_item = QueueItem(
-        queue_id=protocol.player.player_id,
+        queue_id=scenario.mass.player_queues.queue_id_for(protocol.player.player_id),
         queue_item_id="q1",
         name="Song",
         duration=TRACK_LENGTH,
@@ -188,6 +192,23 @@ async def test_a_wav_track_is_served_as_a_file(scenario: Scenario) -> None:
     queue_item.media_item = MagicMock(media_type=MediaType.TRACK)
 
     assert scenario.mass.streams.serves_as_file(protocol, queue_item, protocol.output_codec)
+
+
+async def test_a_flac_track_is_served_as_an_hls_stream_with_its_length(scenario: Scenario) -> None:
+    """A track in FLAC goes to the player as HLS, which declares its exact length."""
+    protocol = await _register(scenario)
+    assert protocol.player is not None
+    await _save(scenario, {CONF_PLAYBACK_QUALITY: Quality.LOSSLESS_COMPRESSED.value})
+    queue_item = QueueItem(
+        queue_id=scenario.mass.player_queues.queue_id_for(protocol.player.player_id),
+        queue_item_id="q1",
+        name="Song",
+        duration=TRACK_LENGTH,
+    )
+    queue_item.media_item = MagicMock(media_type=MediaType.TRACK)
+
+    assert protocol.output_codec == ContentType.FLAC
+    assert scenario.mass.streams.item_delivery(protocol, queue_item) == Delivery.HLS
 
 
 async def test_a_track_is_polled_every_second_near_its_end() -> None:

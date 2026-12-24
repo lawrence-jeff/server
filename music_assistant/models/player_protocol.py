@@ -35,10 +35,9 @@ from music_assistant_models.enums import (
     PlayerType,
     ProtocolRole,
 )
-from music_assistant_models.errors import ActionUnavailable, UnsupportedFeaturedException
+from music_assistant_models.errors import ActionUnavailable
 from music_assistant_models.player import (
     DeviceInfo,
-    OutputProtocol,
     PlayerMedia,
     PlayerOption,
     PlayerOptionValueType,
@@ -50,6 +49,7 @@ from propcache import under_cached_property as cached_property
 
 from music_assistant.constants import (
     CONF_CACHED_ARP_MAC,
+    CONF_ENABLE_ICY_METADATA,
     CONF_ENTRY_SAMPLE_RATES,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_PLAYBACK_METHOD,
@@ -57,6 +57,7 @@ from music_assistant.constants import (
     CONF_RADIO_PLAYBACK_QUALITY,
     CONF_SAMPLE_RATES,
     SAME_AS_PLAYBACK_QUALITY,
+    IcyMetadata,
     PlaybackMethod,
     PlaybackQuality,
 )
@@ -83,10 +84,10 @@ LOGGER = logging.getLogger(__name__)
 # TypeVar for config value type inference
 _ConfigValueT = TypeVar("_ConfigValueT", bound=ConfigValueType)
 
-# config-derived cached properties (propcache keys in PlayerProtocol._cache); these are
+# config-derived cached property (propcache key in PlayerProtocol._cache); it is
 # only invalidated by set_config, all other cached properties (including those defined
 # by provider implementations) are invalidated on every state update
-_CONFIG_CACHED_PROPS = frozenset({"enabled", "flow_mode"})
+_CONFIG_CACHED_PROPS = frozenset({"enabled"})
 
 # the (sample_rate, bit_depth) pairs the sample rates setting offers
 _SAMPLE_RATES_SETTING_PAIRS = [
@@ -140,7 +141,12 @@ class NativeAnnouncementUnavailable(Exception):
 
 
 class Delivery(StrEnum):
-    """How a player can be handed a stream."""
+    """
+    How a player can be handed a stream.
+
+    A file is WAV or MP3, an HLS stream FLAC; a way that a playable format names for another
+    codec is not used.
+    """
 
     # one response without a length
     STREAM = "stream"
@@ -158,13 +164,15 @@ class PlayableFormat:
 
     The deliveries are the only ways the player takes a stream in the codec, in order of
     preference. None declared leaves it to the traits of its protocol, see
-    `PlayerProtocol.deliveries_for`.
+    `PlayerProtocol.deliveries_for`. The channels are the channel counts the player takes a
+    stream of the codec in: 2 for stereo, 6 for 5.1 and 8 for 7.1.
     """
 
     codec: ContentType
     sample_rates: tuple[int, ...]
     bit_depths: tuple[int, ...]
     deliveries: tuple[Delivery, ...] = ()
+    channels: tuple[int, ...] = (2,)
 
 
 def playable_formats_for(
@@ -383,22 +391,52 @@ class PlayerProtocol(ABC):
         Return if the player needs a Content-Length on a stream whose length is not known.
 
         Set this only for a player that stops or loops the audio without one. Every stream
-        that is not a file (see `fetches_files`) then declares a length it never reaches and
-        is closed when its audio ends. A file and an announcement are sent with their real
-        length.
+        without a length then declares one it never reaches, and is held open after its audio
+        ends until the player played out what it received. A file (see `fetches_files`), the
+        parts of an HLS stream and an announcement are sent with their real length.
         """
         return False
 
     @property
-    def shows_stream_titles(self) -> bool:
+    def reads_wav_header(self) -> bool:
         """
-        Return if the player shows the titles sent inside the stream of a radio or live item.
+        Return if the player reads the header of a WAV stream.
 
-        Such a player gets them (as ICY metadata) in the stream of a radio station or live
-        source whenever it asks for them. The ICY metadata setting plays no part in that:
-        it only applies to a queue in flow mode.
+        Set this to False for a player that is told the PCM format over its own protocol and
+        plays the header of a WAV stream as audio. Such a player gets uncompressed audio as
+        raw PCM without a header instead, in the format the Content-Type of the stream states.
         """
-        return False
+        return True
+
+    @property
+    def default_icy_metadata(self) -> IcyMetadata | None:
+        """
+        Return the track info to send inside an endless stream when the user picked none.
+
+        An endless stream is a queue in flow mode, a radio station or a live source. Only a
+        player that asks for ICY metadata gets it. Return None for a player that never asks for
+        it, or has no use for it: the player then gets no setting for it either.
+        """
+        return IcyMetadata.DISABLED
+
+    @property
+    @final
+    def icy_metadata(self) -> IcyMetadata:
+        """Return the track info to send inside an endless stream, from its setting."""
+        if (default := self.default_icy_metadata) is None:
+            return IcyMetadata.DISABLED
+        conf_value = self._config.get_value(CONF_ENABLE_ICY_METADATA)
+        return IcyMetadata(conf_value) if isinstance(conf_value, str) else default
+
+    @property
+    def uses_http_streaming(self) -> bool:
+        """
+        Return if the player gets its audio as an HTTP stream from the server.
+
+        A player that is fed its audio over a protocol of its own does not get the settings
+        that only apply to HTTP streams.
+        """
+        return True
 
     @property
     @final
@@ -448,6 +486,16 @@ class PlayerProtocol(ABC):
             (ContentType.WAV, ContentType.FLAC, ContentType.MP3), _SAMPLE_RATES_SETTING_PAIRS
         )
 
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """
+        Return whether the playable formats hold the sample rates the player plays.
+
+        Otherwise the user's sample rates setting narrows them: an HTTP based player gets the
+        generic setting when it gives no sample rates setting of its own.
+        """
+        return False
+
     @final
     def deliveries_for(self, codec: ContentType) -> tuple[Delivery, ...]:
         """
@@ -496,7 +544,7 @@ class PlayerProtocol(ABC):
         if not codecs:
             return ContentType.FLAC
         conf_quality = self._config.get_value(CONF_PLAYBACK_QUALITY)
-        # a stored value is not checked against the options the protocol offers now
+        # a stored level the protocol does not offer now falls back to the default
         if isinstance(conf_quality, str) and conf_quality in codecs:
             return codecs[PlaybackQuality(conf_quality)]
         return codecs.get(self.default_playback_quality) or next(iter(codecs.values()))
@@ -578,7 +626,11 @@ class PlayerProtocol(ABC):
 
     @property
     def default_playback_method(self) -> PlaybackMethod:
-        """Return the playback method to use when the user picked none."""
+        """
+        Return the playback method to use when the user picked none.
+
+        The default is the player queue when the protocol offers it, else the continuous stream.
+        """
         if PlaybackMethod.PLAYER_QUEUE in self.playback_methods:
             return PlaybackMethod.PLAYER_QUEUE
         return PlaybackMethod.CONTINUOUS
@@ -603,11 +655,28 @@ class PlayerProtocol(ABC):
         """
         return False
 
+    def pull_channel_count(self, source_channels: int | None) -> int | None:
+        """
+        Return the channel count this protocol pulls the audio of a source in, or None.
+
+        None, the default, is for a protocol that plays the stream of the streams controller
+        as it is (see `StreamsAudio.stream_channel_count`). A protocol that pulls raw PCM
+        (`StreamsController.get_stream()`) and converts it for each of its players itself
+        returns the count it asks for there: 2, 6 (5.1) or 8 (7.1). The audio of a queue
+        item is kept ready for that count, and two items are mixed into each other only when
+        they are pulled in the same count.
+
+        :param source_channels: Channel count of the source, None for the most channels the
+            protocol pulls any source in.
+        """
+        return None
+
     def live_stream_head_start(self, codec: ContentType) -> float:
         """
         Return the seconds of silence a live stream in the given codec starts with for this player.
 
-        A live stream, such as that of a live source, has no audio ahead of itself when it
+        Applies to a live source that plays on the player (such as Spotify Connect or AirPlay
+        Receiver), never to a radio station. Such a source has no audio ahead of itself when it
         starts. A player that needs some gets this much silence first, and silence again
         whenever the stream falls under half of that ahead of real time. The default, 0, sends a
         live stream as it comes.
@@ -639,6 +708,17 @@ class PlayerProtocol(ABC):
         itself, to read its state back from the device. It is called on the event loop
         and must return quickly.
         """
+
+    def on_queue_position_served(self, queue_index: int, queue_item_id: str) -> None:  # noqa: B027
+        """
+        Handle callback when a stream request addressed by queue position arrives.
+
+        Called for every such GET request, before it is answered.
+
+        :param queue_index: The queue position the player fetched.
+        :param queue_item_id: The queue item that is served for that position.
+        """
+        # optional callback, for a player that fetches its queue items by position
 
     def resolve_output_protocol(self) -> PlayerProtocol:
         """
@@ -726,8 +806,9 @@ class PlayerProtocol(ABC):
         """
         Return the static group members for a player group.
 
-        For PlayerType.GROUP return the player_ids of members that must/can not be removed by
-        the user. For all other player types return an empty list.
+        For PlayerType.GROUP return the ids of members that must/can not be removed by the
+        user: player ids for a ProtocolRole.VIRTUAL protocol, else protocol ids.
+        For all other player types return an empty list.
         """
         return self._attr_static_group_members
 
@@ -828,10 +909,9 @@ class PlayerProtocol(ABC):
         """
         Return the (id of) the active source of the player.
 
-        Only required if the player supports PlayerFeature.SELECT_SOURCE.
-
         Set to None if the player is not currently playing a source or
-        the id of this protocol if it is currently playing a MA queue.
+        the id of this protocol if it is currently playing a MA queue,
+        else the id of the source it plays, such as one of its source_list.
         """
         return self._attr_active_source
 
@@ -906,8 +986,10 @@ class PlayerProtocol(ABC):
         Return the group members of the player.
 
         If there are other players synced/grouped with this player,
-        this should return the protocol id's of this provider synced to this player,
-        and this should include the protocol's own id (as first item in the list).
+        this should return the protocol id's of this provider synced to this player
+        (player ids for a ProtocolRole.VIRTUAL protocol).
+        A sync leader includes its own id (as first item in the list), a
+        PlayerType.GROUP lists its members only.
 
         If there are currently no group members, this should return an empty list.
         """
@@ -942,11 +1024,26 @@ class PlayerProtocol(ABC):
         return False
 
     @property
+    def hands_over_own_queue(self) -> bool:
+        """
+        Return whether the own queue of this player plays on when it leaves the group it leads.
+
+        A `set_members` call with only this player's own id in `player_ids_to_remove` then keeps
+        the group playing, led by a member the devices pick, and moves the playing queue of this
+        player to the player of that member (`move_playing_queue`) before it returns. A call that
+        returns without that move leaves the queue to be stopped and started again on a member,
+        as it is without this. The answer may depend on what the player plays at the moment it
+        is asked.
+        """
+        return False
+
+    @property
     def can_group_with(self) -> set[str]:
         """
         Return the id's of players this player can group with.
 
         This should return set of protocol id's this player can group/sync with
+        (player ids for a ProtocolRole.VIRTUAL protocol)
         or just the provider's instance_id if all players can group with each other.
         """
         return self._attr_can_group_with
@@ -1055,8 +1152,9 @@ class PlayerProtocol(ABC):
         AirPlay/DLNA protocol that merely happens to be its preferred playback output. When
         this is set, grouping selection tries native grouping first; the usual compatibility
         checks still decide whether native grouping is actually possible, and every other
-        player keeps the default protocol-first ordering. Playback output selection is
-        unaffected.
+        player keeps the default protocol-first ordering. A group that is on an audio protocol
+        that can group members already, and that the player can play on, takes the player on
+        that protocol instead. Playback output selection is unaffected.
         """
         return False
 
@@ -1173,11 +1271,27 @@ class PlayerProtocol(ABC):
         Seek to a specific position in the current track.
         Will only be called if the player reports PlayerFeature.SEEK is
         supported and the player is NOT currently playing a MA queue, or
-        when it reports `can_seek_in_file` for the queue item it plays as a file.
+        when it reports `can_seek_in_file` for the queue item it plays as a file or as an HLS
+        stream with its length.
 
         :param position: The position to seek to, in seconds.
         """
         raise NotImplementedError("seek needs to be implemented when PlayerFeature.SEEK is set")
+
+    async def resync_live_source(  # noqa: B027
+        self, get_position: Callable[[], float | None]
+    ) -> None:
+        """
+        Drop the audio queued for a live source and play on from what the source delivers now.
+
+        A live source (such as Spotify Connect) counts audio as played when it is
+        read, so audio the player still has queued is audio the source's clock
+        already ran past. A player that queues a long lead can drop it here, after
+        a seek, so what is heard matches the source's position.
+
+        :param get_position: Returns the source's position now, in seconds, or None
+            when the source does not play; read at the moment the re-sync starts.
+        """
 
     async def set_shuffle(self, shuffle_enabled: bool) -> None:
         """
@@ -1222,23 +1336,6 @@ class PlayerProtocol(ABC):
             "play_media needs to be implemented when PlayerFeature.PLAY_MEDIA is set"
         )
 
-    async def on_protocol_playback(
-        self,
-        output_protocol: OutputProtocol,
-    ) -> None:
-        """
-        Handle callback when playback starts on a protocol output.
-
-        Called by the Player Controller on the native protocol of a player after
-        play_media is executed on one of its audio protocols. Allows the native
-        implementation to perform special logic when protocol playback starts.
-
-        Optional - providers can override to implement protocol-specific logic.
-
-        :param output_protocol: The OutputProtocol object containing protocol details.
-        """
-        return  # Optional callback - no-op by default
-
     def get_shared_stream(
         self, media: PlayerMedia, pcm_format: AudioFormat
     ) -> AsyncGenerator[bytes] | None:
@@ -1247,7 +1344,7 @@ class PlayerProtocol(ABC):
 
         Override in the protocol of a group that hands its members media of a stream it
         produces itself. A member that takes raw audio asks for it here, under the media
-        it was handed (whose ``source_id`` is the id of the group player).
+        it was handed (whose ``source_id`` is the id of the queue of the group player).
 
         :param media: The media a member was asked to play.
         :param pcm_format: The PCM format the member wants the audio in.
@@ -1261,8 +1358,8 @@ class PlayerProtocol(ABC):
 
         Override in the protocol of a group that hands its members media of a stream it
         produces itself. A member that fetches its audio over HTTP asks for the url here,
-        under the media it was handed (whose ``source_id`` is the id of the group player),
-        once the protocol that plays it is known.
+        under the media it was handed (whose ``source_id`` is the id of the queue of the
+        group player), once the protocol that plays it is known.
 
         :param media: The media a member was asked to play.
         :param protocol: The protocol of the member that plays the media.
@@ -1322,8 +1419,9 @@ class PlayerProtocol(ABC):
 
         This will NOT be called if the end of the queue is reached (and repeat disabled).
         This will NOT be called if the player is using flow mode to playback the queue.
+        This will NOT be called if the player plays the queue track by track.
 
-         :param media: Details of the item that needs to be enqueued on the player.
+        :param media: Details of the item that needs to be enqueued on the player.
         """
         raise NotImplementedError(
             "enqueue_next_media needs to be implemented when PlayerFeature.ENQUEUE is set"
@@ -1360,6 +1458,15 @@ class PlayerProtocol(ABC):
             "play_announcement needs to be implemented when PlayerFeature.PLAY_ANNOUNCEMENT is set"
         )
 
+    @asynccontextmanager
+    async def prepare_select_source(self, source: str) -> AsyncIterator[None]:
+        """
+        Scope provider preparation across auto-power and the ensuing source selection.
+
+        :param source: The source(id) that is about to be selected.
+        """
+        yield
+
     async def select_source(self, source: str) -> None:
         """
         Handle SELECT SOURCE command on the player.
@@ -1378,7 +1485,7 @@ class PlayerProtocol(ABC):
 
         Will only be called if the PlayerFeature.SELECT_SOUND_MODE is supported.
 
-        :param source: The sound_mode(id) to select, as defined in the sound_mode_list.
+        :param sound_mode: The sound_mode(id) to select, as defined in the sound_mode_list.
         """
         raise NotImplementedError(
             "select_sound_mode needs to be implemented when PlayerFeature.SELECT_SOUND_MODE is set"
@@ -1394,7 +1501,7 @@ class PlayerProtocol(ABC):
         :param option_value: The new value of the PlayerOption
         """
         raise NotImplementedError(
-            "set_option needs to be implemented when PlayerFeature.Option is set"
+            "set_option needs to be implemented when PlayerFeature.OPTIONS is set"
         )
 
     async def set_members(
@@ -1408,8 +1515,10 @@ class PlayerProtocol(ABC):
         Group or ungroup the given child player(s) to/from this player.
         Will only be called if the PlayerFeature.SET_MEMBERS is supported.
 
-        :param player_ids_to_add: List of protocol id's to add to the group.
-        :param player_ids_to_remove: List of protocol id's to remove from the group.
+        :param player_ids_to_add: List of protocol id's to add to the group
+            (player ids for a ProtocolRole.VIRTUAL protocol).
+        :param player_ids_to_remove: List of protocol id's to remove from the group
+            (player ids for a ProtocolRole.VIRTUAL protocol).
         """
         raise NotImplementedError(
             "set_members needs to be implemented when PlayerFeature.SET_MEMBERS is set"
@@ -1423,6 +1532,21 @@ class PlayerProtocol(ABC):
         if the 'needs_poll' property is True.
         """
         raise NotImplementedError("poll needs to be implemented when needs_poll is True")
+
+    async def can_restart_lost_stream(self) -> bool:
+        """Check for a source change at the device before recovering a lost stream."""
+        return True
+
+    async def refresh_volume(self) -> None:  # noqa: B027
+        """
+        Read the level and mute of the device afresh, before another protocol acts on them.
+
+        Called right before an AirPlay session of the same device starts at the level of this
+        protocol, so a protocol that only learns a change made on the device itself (with its
+        remote or its app) at its next poll can read it first. A device that does not answer
+        keeps the level this protocol holds; that is handled here, nothing is raised. The
+        default keeps the level as it is.
+        """
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """
@@ -1560,11 +1684,9 @@ class PlayerProtocol(ABC):
         for callback in callbacks:
             try:
                 callback()
-            except Exception as err:  # noqa: BLE001 - one failing callback must not stop the others
-                self.logger.error(
-                    "Error calling on_detach callback for protocol %s: %s",
-                    self.protocol_id,
-                    err,
+            except Exception:  # one failing callback must not stop the others
+                self.logger.exception(
+                    "Error calling on_detach callback for protocol %s", self.protocol_id
                 )
 
     async def on_remove(self) -> None:
@@ -1620,23 +1742,6 @@ class PlayerProtocol(ABC):
         self._attr_active_source = None
         self._attr_current_media = None
 
-    async def group_with(self, target_protocol_id: str) -> None:
-        """
-        Handle GROUP_WITH command on the player.
-
-        Group this player to the given syncleader/target.
-        Will only be called if the PlayerFeature.SET_MEMBERS is supported.
-
-        :param target_protocol_id: protocol id of the target player / sync leader.
-        """
-        # convenience helper method
-        # no need to implement unless your player/provider has an optimized way to execute this
-        # default implementation will simply call set_members
-        # to add the target player to the group.
-        target = self.provider.get_protocol(target_protocol_id, raise_unavailable=True)
-        assert target  # for type checking
-        await target.set_members(player_ids_to_add=[self.protocol_id])
-
     async def ungroup(self) -> None:
         """
         Handle UNGROUP command on the player.
@@ -1664,6 +1769,56 @@ class PlayerProtocol(ABC):
         :param group_id: Id of the group player.
         """
         return False
+
+    @property
+    def left_group_by_itself(self) -> bool:
+        """
+        Return whether this protocol left its group by itself.
+
+        A group player with fixed members does not add it back on its own: the next playback
+        of the group does. A dynamic group drops a member that left its leader by itself.
+        """
+        return False
+
+    def lets_out_for_announcement(self, player_id: str) -> bool:
+        """
+        Return whether this group player plays on without a member while that plays an announcement.
+
+        Asked for a member of a group whose members can not change. When it does, the member
+        stays a member: take_out_for_announcement takes it out of the playback of the group
+        for the announcement, and take_back_after_announcement takes it back afterwards.
+
+        :param player_id: Id of the member.
+        """
+        return False
+
+    async def take_out_for_announcement(self, player_id: str) -> None:
+        """
+        Take a member out of the playback of this group player, which plays on without it.
+
+        Only called when lets_out_for_announcement says so, under the playback locks of the
+        group player and of the member.
+
+        :param player_id: Id of the member.
+        """
+        raise NotImplementedError(
+            "take_out_for_announcement needs to be implemented when lets_out_for_announcement "
+            "can return True"
+        )
+
+    async def take_back_after_announcement(self, player_id: str) -> None:
+        """
+        Take a member back into the playback of this group player after its announcement.
+
+        Called after take_out_for_announcement, also when the announcement failed, under the
+        playback locks of the group player and of the member.
+
+        :param player_id: Id of the member.
+        """
+        raise NotImplementedError(
+            "take_back_after_announcement needs to be implemented when "
+            "lets_out_for_announcement can return True"
+        )
 
     def counts_in(self, player_id: str) -> bool:
         """
@@ -1716,15 +1871,6 @@ class PlayerProtocol(ABC):
         """
         # optional callback for group players that can follow a session that changed hands
         return False
-
-    def on_queue_position_served(self, queue_index: int, queue_item_id: str) -> None:  # noqa: B027
-        """
-        Handle callback when a stream request addressed by queue position was served.
-
-        :param queue_index: The queue position the player fetched.
-        :param queue_item_id: The queue item whose audio went out for that position.
-        """
-        # optional callback, for a player that fetches its queue items by position
 
     def on_sync_parent_updated(
         self, sync_parent: Player, changed_values: dict[str, tuple[Any, Any]]
@@ -1834,7 +1980,9 @@ class PlayerProtocol(ABC):
         return frozenset(identifiers)
 
     @final
-    def get_supported_sample_rates(self, codec: ContentType | None = None) -> list[tuple[int, int]]:
+    def get_supported_sample_rates(
+        self, codec: ContentType | None = None, channels: int = 2
+    ) -> list[tuple[int, int]]:
         """
         Return the resolved (sample_rate, bit_depth) pairs the player can play.
 
@@ -1843,8 +1991,12 @@ class PlayerProtocol(ABC):
 
         :param codec: Return the pairs the player plays this codec in (see
             ``playable_formats``); a codec it lists no format for gets every pair.
+        :param channels: The channel count of the stream: the pairs come from the formats that
+            list it.
         """
-        playable_formats = self.playable_formats
+        playable_formats = [
+            playable for playable in self.playable_formats if channels in playable.channels
+        ]
         if self.declares_supported_sample_rates:
             declared = {
                 (sample_rate, bit_depth)
@@ -1873,16 +2025,6 @@ class PlayerProtocol(ABC):
         return self._pairs_playable_in(codec, config_rates or [(44100, 16)], playable_formats)
 
     @property
-    def declares_supported_sample_rates(self) -> bool:
-        """
-        Return whether the playable formats hold the sample rates the player plays.
-
-        Otherwise the user's sample rates setting narrows them: an HTTP based player gets the
-        generic setting when it gives no sample rates setting of its own.
-        """
-        return False
-
-    @property
     def corrected_elapsed_time(self) -> float | None:
         """Return the corrected/realtime elapsed time."""
         if self.elapsed_time is None or self.elapsed_time_last_updated is None:
@@ -1893,7 +2035,7 @@ class PlayerProtocol(ABC):
             )
         return _clamp_elapsed_time(self.elapsed_time)
 
-    @cached_property
+    @property
     @final
     def flow_mode(self) -> bool:
         """Return if the player(protocol) plays a queue as one continuous stream."""
@@ -1930,8 +2072,9 @@ class PlayerProtocol(ABC):
         """
         Publish what the protocol reports through the state of its player.
 
-        This method should be called whenever a reported value changed. It does nothing
-        while the protocol is not attached to a player.
+        This method should be called whenever a reported value changed, also before the
+        protocol is attached to a player: it is then matched to its player again on what
+        it reports.
 
         :param force_update: If True, always recalculate the state, even when no
         (known) input changed. An update event still only fires when the
@@ -2039,14 +2182,6 @@ class PlayerProtocol(ABC):
     def supports_feature(self, feature: PlayerFeature) -> bool:
         """Return True if this player supports the given feature."""
         return feature in self.supported_features
-
-    @final
-    def check_feature(self, feature: PlayerFeature) -> None:
-        """Check if this player supports the given feature."""
-        if not self.supports_feature(feature):
-            raise UnsupportedFeaturedException(
-                f"Player {self.display_name} does not support feature {feature.name}"
-            )
 
     def __hash__(self) -> int:
         """Return a hash of the protocol object."""
@@ -2184,7 +2319,11 @@ class PlayerProtocol(ABC):
     @final
     def _universal_group_protocol(self, media: PlayerMedia) -> PlayerProtocol | None:
         """Return the protocol of the group that handed over the stream of a universal group."""
-        group = self.mass.players.get_player(media.source_id) if media.source_id else None
+        group = (
+            self.mass.players.get_player(self.mass.player_queues.player_id_for(media.source_id))
+            if media.source_id
+            else None
+        )
         return group.own_protocol if group is not None else None
 
 
@@ -2195,8 +2334,10 @@ __all__ = [
     "AnnouncementFeature",
     "Delivery",
     "DeviceInfo",
+    "NativeAnnouncementUnavailable",
     "PlayableFormat",
     "PlayerMedia",
     "PlayerProtocol",
     "PlayerSource",
+    "playable_formats_for",
 ]

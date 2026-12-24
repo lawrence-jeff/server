@@ -548,7 +548,9 @@ def _dispatch_handler(*, known_player: bool = True) -> Any:
         SimpleNamespace(
             config=SimpleNamespace(get_protocol_value=lambda *_: "anonymous"),
             players=SimpleNamespace(get_player_id_of_protocol=lambda _id: None),
-            player_queues=SimpleNamespace(get=lambda _id: None),
+            player_queues=SimpleNamespace(
+                get=lambda _id: None, queue_id_for=lambda player_id: player_id
+            ),
         )
     )
     cli = MagicMock()

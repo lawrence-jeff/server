@@ -31,7 +31,6 @@ from music_assistant.providers.fully_kiosk.player import FullyKioskPlayer
 from music_assistant.providers.hass_players.player import HomeAssistantPlayer
 from music_assistant.providers.heos.player import HeosPlayer
 from music_assistant.providers.mpd.player import MPDPlayer
-from music_assistant.providers.msx_bridge.player import MSXPlayer
 from music_assistant.providers.musiccast.player import MusicCastPlayer
 from music_assistant.providers.raumfeld.player import RaumfeldPlayer
 from music_assistant.providers.roku_media_assistant.player import MediaAssistantPlayer
@@ -69,7 +68,7 @@ DEFAULTS: list[Any] = [
     pytest.param(AlexaPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="alexa"),
     pytest.param(AmpliPiZonePlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="amplipi"),
     # the levels of a Bluesound player depend on its playback method, which is cached
-    pytest.param(BluesoundPlayer, {"_cache": {}}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="bluesound"),
+    pytest.param(BluesoundPlayer, {"_cache": {}}, LOSSLESS, FLAC, FLAC, MP3, FLAC, id="bluesound"),
     pytest.param(BoseSoundTouchPlayer, {}, COMPRESSED, MP3, MP3, MP3, MP3, id="bose_soundtouch"),
     pytest.param(ChromecastPlayer, {}, COMPRESSED, MP3, MP3, MP3, WAV, id="chromecast"),
     pytest.param(DLNAPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="dlna"),
@@ -111,9 +110,8 @@ DEFAULTS: list[Any] = [
         id="heos",
     ),
     pytest.param(MPDPlayer, {}, COMPRESSED, MP3, MP3, MP3, WAV, id="mpd"),
-    pytest.param(MSXPlayer, {}, COMPRESSED, MP3, MP3, MP3, MP3, id="msx_bridge"),
     pytest.param(MusicCastPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="musiccast"),
-    pytest.param(RaumfeldPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="raumfeld"),
+    pytest.param(RaumfeldPlayer, {}, LOSSLESS, FLAC, FLAC, MP3, FLAC, id="raumfeld"),
     pytest.param(MediaAssistantPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="roku"),
     pytest.param(WamPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="samsung_wam"),
     # a Sendspin client declares its own formats; without a connected client there are none
@@ -161,13 +159,26 @@ DEFAULTS: list[Any] = [
     pytest.param(SonosS1Player, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="sonos_s1"),
     pytest.param(
         SqueezelitePlayer,
-        {"_sample_rates": (44100, 48000)},
-        UNCOMPRESSED,
-        WAV,
-        WAV,
+        {"_sample_rates": (44100, 48000), "client": MagicMock(device_type="squeezeplay")},
+        LOSSLESS,
+        FLAC,
+        FLAC,
         MP3,
         WAV,
         id="squeezelite",
+    ),
+    pytest.param(
+        SqueezelitePlayer,
+        {
+            "_sample_rates": (44100, 48000),
+            "client": MagicMock(device_type="boom", supported_codecs=["flc", "pcm", "mp3"]),
+        },
+        COMPRESSED,
+        MP3,
+        MP3,
+        MP3,
+        WAV,
+        id="squeezebox_logitech_firmware",
     ),
     pytest.param(WiimPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="wiim"),
     pytest.param(YandexStationPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="yandex_station"),
@@ -237,18 +248,15 @@ def test_a_picked_playback_quality_wins(
     assert protocol.output_codec_for(MediaType.AUDIO_SOURCE) == codec
 
 
-@pytest.mark.parametrize(
-    ("method", "codec"),
-    [(PlaybackMethod.CONTINUOUS, FLAC), (PlaybackMethod.TRACK_BY_TRACK, WAV)],
-)
-def test_a_picked_flac_plays_on_bluesound_with_the_continuous_stream_only(
-    method: PlaybackMethod, codec: ContentType
+@pytest.mark.parametrize("method", [PlaybackMethod.CONTINUOUS, PlaybackMethod.TRACK_BY_TRACK])
+def test_a_picked_flac_plays_on_bluesound_with_every_playback_method(
+    method: PlaybackMethod,
 ) -> None:
-    """FLAC picked for a Bluesound player plays on the continuous stream, else WAV."""
+    """FLAC picked for a Bluesound player plays as HLS, with every playback method."""
     protocol = _protocol(BluesoundPlayer, {"_cache": {}}, "lossless_compressed", method.value)
 
-    assert protocol.output_codec_for(MediaType.TRACK) == codec
-    assert protocol.output_codec_for(MediaType.AUDIO_SOURCE) == codec
+    assert protocol.output_codec_for(MediaType.TRACK) == FLAC
+    assert protocol.output_codec_for(MediaType.AUDIO_SOURCE) == FLAC
 
 
 def _protocol(

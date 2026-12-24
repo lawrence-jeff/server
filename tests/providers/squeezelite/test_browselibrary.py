@@ -321,6 +321,7 @@ def _handler(
     handler.mass.player_queues.get_active_queue.return_value = SimpleNamespace(queue_id="p1")
     handler.mass.players.get_player.return_value = SimpleNamespace(group_members=[])
     handler.mass.players.get_player_id_of_protocol.return_value = None
+    handler.mass.player_queues.player_id_for.side_effect = lambda queue_id: queue_id
     return handler, cli, player
 
 

@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import struct
-import wave
+import re
 from collections.abc import AsyncGenerator
-from io import BytesIO
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -23,13 +22,13 @@ from music_assistant.helpers.audio import (
     calculate_content_length,
     create_streaming_wave_header,
     get_measured_duration,
-    parse_loudnorm,
+    get_mime_type,
     realtime_pcm_pacer,
     resolve_output_player_ids,
     store_measured_duration,
 )
 from music_assistant.helpers.ffmpeg import DEFAULT_MP3_BIT_RATE
-from tests.common import MockProvider, attach_mock, mock_player_mass
+from tests.common import MockProvider, attach_mock, mock_player_mass, virtual_loop_clock
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -69,6 +68,22 @@ def test_wav_content_length_counts_its_header() -> None:
     assert len(create_streaming_wave_header(wav)) == 44
 
 
+@pytest.mark.parametrize(
+    ("content_type", "mime_type"),
+    [
+        (ContentType.WAV, "audio/wav"),
+        (ContentType.PCM_S24LE, "audio/pcm;codec=pcm;rate=96000;bitrate=24;channels=2"),
+        (ContentType.FLAC, "audio/flac"),
+        (ContentType.MP3, "audio/mpeg"),
+    ],
+)
+def test_mime_type_of_a_stream_format(content_type: ContentType, mime_type: str) -> None:
+    """A WAV stream is named without its format, raw PCM states it for the player."""
+    fmt = AudioFormat(content_type=content_type, sample_rate=96000, bit_depth=24)
+
+    assert get_mime_type(fmt.output_format_str) == mime_type
+
+
 def test_uncompressed_length_of_a_duration_with_a_fraction_ends_on_a_frame() -> None:
     """A length with a fraction of a second never ends inside a frame."""
     pcm = AudioFormat(
@@ -81,7 +96,12 @@ def test_uncompressed_length_of_a_duration_with_a_fraction_ends_on_a_frame() -> 
 def test_build_concat_filelist_plain_paths() -> None:
     """Paths without special characters are wrapped verbatim, one per line."""
     result = build_concat_filelist(["/music/a.mp3", "/music/b.mp3"])
-    assert result == "file '/music/a.mp3'\nfile '/music/b.mp3'\n"
+    assert result == (
+        "file '/music/a.mp3'\n"
+        "option ignore_chapters 1\n"
+        "file '/music/b.mp3'\n"
+        "option ignore_chapters 1\n"
+    )
 
 
 def test_build_concat_filelist_escapes_apostrophes() -> None:
@@ -93,9 +113,9 @@ def test_build_concat_filelist_escapes_apostrophes() -> None:
     """
     path = "/audiobooks/Herman Parish - Young Amelia Bedelia's Audio Collection/01.mp3"
     result = build_concat_filelist([path])
-    assert (
-        result
-        == "file '/audiobooks/Herman Parish - Young Amelia Bedelia'\\''s Audio Collection/01.mp3'\n"
+    assert result == (
+        "file '/audiobooks/Herman Parish - Young Amelia Bedelia'\\''s Audio Collection/01.mp3'\n"
+        "option ignore_chapters 1\n"
     )
     # The original apostrophe must survive once the escaping is unwrapped.
     assert path in result.replace("'\\''", "'")
@@ -104,7 +124,7 @@ def test_build_concat_filelist_escapes_apostrophes() -> None:
 def test_build_concat_filelist_escapes_multiple_apostrophes() -> None:
     """Every apostrophe in a path is escaped, not just the first."""
     result = build_concat_filelist(["/x/it's a, b's & c's.mp3"])
-    assert result == "file '/x/it'\\''s a, b'\\''s & c'\\''s.mp3'\n"
+    assert result == "file '/x/it'\\''s a, b'\\''s & c'\\''s.mp3'\noption ignore_chapters 1\n"
 
 
 @pytest.mark.parametrize(
@@ -130,62 +150,50 @@ def test_build_concat_filelist_skips_tls_verify_on_request() -> None:
     )
     assert result == (
         "file 'https://192.168.1.10/a.mp3'\n"
+        "option ignore_chapters 1\n"
         "option tls_verify 0\n"
         "file 'http://example.com/b.mp3'\n"
+        "option ignore_chapters 1\n"
         "option tls_verify 0\n"
         "file '/music/c.mp3'\n"
+        "option ignore_chapters 1\n"
     )
 
 
-# verbatim ffmpeg 7.1 output: the report is a block below the marker line, not inline
-FFMPEG_LOUDNORM_OUTPUT = b"""[out#0/null @ 0x93b] Output stream
-[Parsed_loudnorm_0 @ 0x93b41d440] \n{
-\t"input_i" : "-17.86",
-\t"input_tp" : "-1.89",
-\t"input_lra" : "0.40",
-\t"input_thresh" : "-27.86",
-\t"output_i" : "-23.92",
-\t"normalization_type" : "dynamic",
-\t"target_offset" : "-0.08"
-}
-size=N/A time=00:00:03.20 bitrate=N/A speed=  86x
-"""
+def test_build_concat_filelist_skips_embedded_chapters() -> None:
+    """Every part skips its embedded chapters, which the stream never uses."""
+    paths = ["/audiobooks/book/part-1.m4b", "https://example.com/part-2.m4b"]
+    lines = build_concat_filelist(paths).splitlines()
+    assert lines == [
+        "file '/audiobooks/book/part-1.m4b'",
+        "option ignore_chapters 1",
+        "file 'https://example.com/part-2.m4b'",
+        "option ignore_chapters 1",
+    ]
 
 
-def test_parse_loudnorm_reads_the_measurement_ffmpeg_actually_prints() -> None:
-    """The integrated loudness is read from loudnorm's own JSON report block."""
-    assert parse_loudnorm(FFMPEG_LOUDNORM_OUTPUT) == -17.86
+def test_build_concat_filelist_starts_the_first_part_at_the_inpoint() -> None:
+    """Only the first part starts at the in point; the parts after it play from their start."""
+    paths = ["https://example.com/part-1.m4b", "https://example.com/part-2.m4b"]
+    lines = build_concat_filelist(paths, inpoint=200).splitlines()
+    assert lines == [
+        "file 'https://example.com/part-1.m4b'",
+        "inpoint 200",
+        "option ignore_chapters 1",
+        "file 'https://example.com/part-2.m4b'",
+        "option ignore_chapters 1",
+    ]
 
 
-def test_parse_loudnorm_accepts_a_decoded_string() -> None:
-    """Callers that already decoded the output get the same measurement."""
-    assert parse_loudnorm(FFMPEG_LOUDNORM_OUTPUT.decode()) == -17.86
-
-
-@pytest.mark.parametrize(
-    "raw_stderr",
-    [
-        b"ffmpeg: Invalid data found when processing input",
-        b'[Parsed_loudnorm_0 @ 0x1] \n{\n\t"input_i" : "-17.8',
-        "[Parsed_loudnorm_0 @ 0x1] \n{ input_i: -9.0 }",
-    ],
-    ids=["no_report", "truncated_report", "broken_report"],
-)
-def test_parse_loudnorm_without_a_usable_report_returns_none(raw_stderr: bytes | str) -> None:
-    """A missing, cut off or malformed report is not mistaken for a measurement."""
-    assert parse_loudnorm(raw_stderr) is None
-
-
-def test_parse_loudnorm_treats_digital_silence_as_no_measurement() -> None:
-    """A silent clip reports -inf, which is the absence of a level, not a level."""
-    silent = FFMPEG_LOUDNORM_OUTPUT.replace(b'"-17.86"', b'"-inf"')
-    assert parse_loudnorm(silent) is None
-
-
-def test_parse_loudnorm_reads_a_report_from_further_down_the_filter_chain() -> None:
-    """The marker carries the filter's position, which is not zero behind another filter."""
-    chained = FFMPEG_LOUDNORM_OUTPUT.replace(b"[Parsed_loudnorm_0 @", b"[Parsed_loudnorm_1 @")
-    assert parse_loudnorm(chained) == -17.86
+def test_no_code_builds_a_loudnorm_filter() -> None:
+    """Reject FFmpeg's loudnorm filter, not the Python package pyloudnorm."""
+    package = Path(audio_helper.__file__).parents[1]
+    offenders = [
+        str(path.relative_to(package))
+        for path in sorted(package.rglob("*.py"))
+        if re.search(r"\bloudnorm\b", path.read_text(encoding="utf-8"))
+    ]
+    assert offenders == []
 
 
 @pytest.mark.asyncio
@@ -204,15 +212,39 @@ async def test_realtime_pcm_pacer_grants_bounded_initial_burst() -> None:
             yield b"\x00" * 1600  # 0.1s of audio per chunk, produced instantly
 
     loop = asyncio.get_running_loop()
-    start = loop.time()
-    async for _ in realtime_pcm_pacer(_instant_producer(), pcm_format):
-        pass
-    elapsed = loop.time() - start
+    with virtual_loop_clock():
+        start = loop.time()
+        async for _ in realtime_pcm_pacer(_instant_producer(), pcm_format, initial_burst_s=0.5):
+            pass
+        elapsed = loop.time() - start
 
-    # 1.0s of audio with a 0.5s burst allowance should take ~0.5s: clearly less
-    # than realtime (burst granted) but still paced (not instant). Bounds are
-    # deliberately wide to stay robust on loaded CI runners.
-    assert 0.3 < elapsed < 0.9
+    # 1.0s of audio with a 0.5s burst allowance takes 0.5s: less than realtime
+    # (burst granted) but still paced (not instant)
+    assert elapsed == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("content_type", [ContentType.PCM_S16LE, ContentType.MP3])
+@pytest.mark.asyncio
+async def test_realtime_pcm_pacer_closes_its_source_when_it_is_closed(
+    content_type: ContentType,
+) -> None:
+    """A closed pacer closes the stream it reads at once, also one it only passes through."""
+    closed: list[bool] = []
+
+    async def _source() -> AsyncGenerator[bytes]:
+        try:
+            while True:
+                yield b"\x00" * 1600
+        finally:
+            closed.append(True)
+
+    pcm_format = AudioFormat(content_type=content_type, sample_rate=8000, bit_depth=16, channels=1)
+    pacer = realtime_pcm_pacer(_source(), pcm_format, initial_burst_s=0.5)
+
+    assert await anext(pacer)
+    await pacer.aclose()
+
+    assert closed == [True]
 
 
 # 8 kHz 16 bit mono: 16000 bytes a second, in frames of 2 bytes
@@ -273,18 +305,19 @@ async def test_a_source_slower_than_real_time_is_kept_ahead_with_silence() -> No
             yield _audio(0.05)
 
     loop = asyncio.get_running_loop()
-    started = loop.time()
     handed_over = 0
     leads: list[float] = []
     silence_s = 0.0
-    async for chunk in audio_source_head_start(_source(), _HEAD_START_FORMAT, 0.2):
-        handed_over += len(chunk)
-        leads.append(handed_over / _BYTES_PER_SECOND - (loop.time() - started))
-        if not any(chunk):
-            silence_s += len(chunk) / _BYTES_PER_SECOND
+    with virtual_loop_clock():
+        started = loop.time()
+        async for chunk in audio_source_head_start(_source(), _HEAD_START_FORMAT, 0.2):
+            handed_over += len(chunk)
+            leads.append(handed_over / _BYTES_PER_SECOND - (loop.time() - started))
+            if not any(chunk):
+                silence_s += len(chunk) / _BYTES_PER_SECOND
 
-    # loose bounds for a loaded test runner: the lead never runs out, silence made up for it
-    assert min(leads) > 0.05
+    # the lead never falls under half the head start
+    assert min(leads) >= 0.2 / 2
     assert silence_s >= 0.2 + 0.2
 
 
@@ -340,6 +373,68 @@ async def test_an_error_of_the_source_reaches_the_stream_consumer() -> None:
         await anext(stream)
 
 
+@pytest.mark.asyncio
+async def test_realtime_pcm_pacer_holds_after_the_burst_until_its_start_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a later start time the head start passes at once and the rest waits for it."""
+    pcm_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE,
+        sample_rate=8000,
+        bit_depth=16,
+        channels=1,
+    )
+
+    async def _instant_producer() -> AsyncGenerator[bytes]:
+        for _ in range(4):
+            yield b"\x00" * 1600  # 0.1s of audio per chunk, produced instantly
+
+    received = 0
+    # the chunks received when the pacer waits, and how long it waits
+    waits: list[tuple[int, float]] = []
+
+    async def _sleep(delay: float) -> None:
+        waits.append((received, delay))
+
+    monkeypatch.setattr(asyncio, "sleep", _sleep)
+    start_time = asyncio.get_running_loop().time() + 1000
+    async for _ in realtime_pcm_pacer(
+        _instant_producer(), pcm_format, initial_burst_s=0.2, start_time=start_time
+    ):
+        received += 1
+
+    # the chunk that crosses the burst passes before the pacer waits, for its start time
+    assert waits[0][0] == 3
+    assert waits[0][1] > 999
+
+
+@pytest.mark.asyncio
+async def test_realtime_pcm_pacer_makes_up_a_stall_no_faster_than_its_catchup() -> None:
+    """Output that fell behind after a slow read passes at the catch-up speed, not at once."""
+    pcm_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE,
+        sample_rate=8000,
+        bit_depth=16,
+        channels=1,
+    )
+
+    async def _instant_producer() -> AsyncGenerator[bytes]:
+        for _ in range(20):
+            yield b"\x00" * 1600  # 0.1s of audio per chunk, produced instantly
+
+    loop = asyncio.get_running_loop()
+    paced = realtime_pcm_pacer(_instant_producer(), pcm_format, initial_burst_s=0, catchup=2)
+    await anext(paced)
+    await asyncio.sleep(0.6)
+    resumed = loop.time()
+    for _ in range(6):
+        await anext(paced)
+    await paced.aclose()
+
+    # 0.5s behind, the six chunks take about 0.25s at 2x instead of passing at once
+    assert loop.time() - resumed > 0.15
+
+
 _CD_QUALITY = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
 
 
@@ -358,27 +453,6 @@ def test_pcm_slices_are_whole_frames_of_the_requested_length() -> None:
 def test_audio_is_cut_back_to_whole_frames(size: int, expected: int) -> None:
     """A partial frame at the end is dropped, whole frames are left alone."""
     assert len(audio_helper.align_audio_to_frame_boundary(bytes(size), _CD_QUALITY)) == expected
-
-
-@pytest.mark.parametrize(
-    ("samplerate", "channels", "bitspersample"), [(44100, 2, 16), (96000, 6, 24), (8000, 1, 8)]
-)
-def test_wave_header_is_read_back_by_a_wav_reader(
-    samplerate: int, channels: int, bitspersample: int
-) -> None:
-    """A WAV reader takes the header's format, and the length announced matches the duration."""
-    header = audio_helper.create_wave_header(samplerate, channels, bitspersample, duration=3)
-
-    # byte rate and block align, which a WAV reader does not check
-    assert struct.unpack("<LH", header[28:34]) == (
-        samplerate * channels * bitspersample // 8,
-        channels * bitspersample // 8,
-    )
-    with wave.open(BytesIO(header)) as wav:
-        assert wav.getframerate() == samplerate
-        assert wav.getnchannels() == channels
-        assert wav.getsampwidth() == bitspersample // 8
-        assert wav.getnframes() == samplerate * 3
 
 
 @pytest.mark.parametrize(
@@ -515,6 +589,122 @@ def test_normalization_mode(
     expected: VolumeNormalizationMode,
 ) -> None:
     """The mode follows the preference, the measurement and the kind of stream."""
+    assert audio_helper.get_normalization_mode(preference, True, streamdetails) == expected
+
+
+_AUTOMATIC = VolumeNormalizationMode.FALLBACK_DYNAMIC
+_MEASURED = VolumeNormalizationMode.MEASUREMENT_ONLY
+_FALLBACK_FIXED = VolumeNormalizationMode.FALLBACK_FIXED_GAIN
+
+
+@pytest.mark.parametrize(
+    ("preference", "loudness", "loudness_album", "expected"),
+    [
+        # the album's value is the measurement, also for a track without one of its own
+        pytest.param(_AUTOMATIC, None, -9.0, _MEASURED, id="automatic, album known"),
+        pytest.param(_AUTOMATIC, -12.0, -9.0, _MEASURED, id="automatic, both known"),
+        pytest.param(
+            VolumeNormalizationMode.DYNAMIC, None, -9.0, _MEASURED, id="stored dynamic, album known"
+        ),
+        pytest.param(_MEASURED, None, -9.0, _MEASURED, id="measured, album known"),
+        pytest.param(_FALLBACK_FIXED, None, -9.0, _MEASURED, id="fallback fixed, album known"),
+        pytest.param(
+            VolumeNormalizationMode.DISABLED,
+            -12.0,
+            -9.0,
+            VolumeNormalizationMode.DISABLED,
+            id="disabled, album known",
+        ),
+        pytest.param(
+            VolumeNormalizationMode.FIXED_GAIN,
+            -12.0,
+            -9.0,
+            VolumeNormalizationMode.FIXED_GAIN,
+            id="fixed, album known",
+        ),
+        # until the album has a value, every method treats all of its tracks alike, also one with
+        # a value of its own
+        pytest.param(
+            _AUTOMATIC, -12.0, None, VolumeNormalizationMode.DYNAMIC, id="automatic, track known"
+        ),
+        pytest.param(
+            _AUTOMATIC, None, None, VolumeNormalizationMode.DYNAMIC, id="automatic, none known"
+        ),
+        pytest.param(
+            VolumeNormalizationMode.DYNAMIC,
+            -12.0,
+            None,
+            VolumeNormalizationMode.DYNAMIC,
+            id="stored dynamic, track known",
+        ),
+        pytest.param(
+            _MEASURED, -12.0, None, VolumeNormalizationMode.DISABLED, id="measured, track known"
+        ),
+        pytest.param(
+            _MEASURED, None, None, VolumeNormalizationMode.DISABLED, id="measured, none known"
+        ),
+        pytest.param(
+            _FALLBACK_FIXED,
+            -12.0,
+            None,
+            VolumeNormalizationMode.FIXED_GAIN,
+            id="fallback fixed, track known",
+        ),
+        pytest.param(
+            _FALLBACK_FIXED,
+            None,
+            None,
+            VolumeNormalizationMode.FIXED_GAIN,
+            id="fallback fixed, none known",
+        ),
+        pytest.param(
+            VolumeNormalizationMode.DISABLED,
+            None,
+            None,
+            VolumeNormalizationMode.DISABLED,
+            id="disabled, none known",
+        ),
+        pytest.param(
+            VolumeNormalizationMode.FIXED_GAIN,
+            None,
+            None,
+            VolumeNormalizationMode.FIXED_GAIN,
+            id="fixed, none known",
+        ),
+    ],
+)
+def test_normalization_mode_of_a_track_played_as_part_of_an_album(
+    preference: VolumeNormalizationMode,
+    loudness: float | None,
+    loudness_album: float | None,
+    expected: VolumeNormalizationMode,
+) -> None:
+    """A track that plays as part of an album counts the album's loudness as its measurement."""
+    streamdetails = _stream(loudness=loudness)
+    streamdetails.loudness_album = loudness_album
+    streamdetails.prefer_album_loudness = True
+
+    assert audio_helper.get_normalization_mode(preference, True, streamdetails) == expected
+
+
+@pytest.mark.parametrize(
+    ("preference", "loudness", "expected"),
+    [
+        pytest.param(_MEASURED, None, VolumeNormalizationMode.DISABLED, id="measured, none known"),
+        pytest.param(_MEASURED, -12.0, _MEASURED, id="measured, track known"),
+        pytest.param(_AUTOMATIC, None, VolumeNormalizationMode.DYNAMIC, id="automatic"),
+        pytest.param(
+            _FALLBACK_FIXED, None, VolumeNormalizationMode.FIXED_GAIN, id="fallback fixed"
+        ),
+    ],
+)
+def test_normalization_mode_of_a_track_played_on_its_own_ignores_its_album(
+    preference: VolumeNormalizationMode, loudness: float | None, expected: VolumeNormalizationMode
+) -> None:
+    """A track that plays on its own goes by its own value, whatever its album's is."""
+    streamdetails = _stream(loudness=loudness)
+    streamdetails.loudness_album = -9.0
+
     assert audio_helper.get_normalization_mode(preference, True, streamdetails) == expected
 
 

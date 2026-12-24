@@ -29,7 +29,6 @@ from music_assistant.providers.fully_kiosk.player import FullyKioskPlayer
 from music_assistant.providers.hass_players.player import HomeAssistantPlayer
 from music_assistant.providers.heos.player import HeosPlayer
 from music_assistant.providers.mpd.player import MPDPlayer
-from music_assistant.providers.msx_bridge.player import MSXPlayer
 from music_assistant.providers.musiccast.player import MusicCastPlayer
 from music_assistant.providers.raumfeld.player import RaumfeldPlayer
 from music_assistant.providers.roku_media_assistant.player import MediaAssistantPlayer
@@ -172,11 +171,6 @@ def _airplay(stored: Any = None) -> Any:
             {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS},
             PlaybackMethod.CONTINUOUS,
         ),
-        (
-            _protocol(MSXPlayer, features=NO_QUEUE_FEATURES),
-            {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.CONTINUOUS},
-            PlaybackMethod.TRACK_BY_TRACK,
-        ),
         (_universal_group(), {PlaybackMethod.CONTINUOUS}, PlaybackMethod.CONTINUOUS),
         (_sync_group(True), {PlaybackMethod.CONTINUOUS}, PlaybackMethod.CONTINUOUS),
         (
@@ -196,7 +190,6 @@ def _airplay(stored: Any = None) -> Any:
         "outside_provider_requires_flow_mode",
         "outside_provider_requires_no_flow_mode",
         "raumfeld",
-        "msx_bridge",
         "universal_group",
         "sync_group_leader_in_flow_mode",
         "sync_group_leader_track_by_track",
@@ -278,9 +271,6 @@ _SHIPPING: list[Any] = [
         HeosPlayer, NO_QUEUE_FEATURES, {TRACK_BY_TRACK, CONTINUOUS}, CONTINUOUS, id="heos"
     ),
     pytest.param(MPDPlayer, NO_QUEUE_FEATURES, {TRACK_BY_TRACK, CONTINUOUS}, CONTINUOUS, id="mpd"),
-    pytest.param(
-        MSXPlayer, NO_QUEUE_FEATURES, {TRACK_BY_TRACK, CONTINUOUS}, TRACK_BY_TRACK, id="msx_bridge"
-    ),
     pytest.param(
         MusicCastPlayer,
         QUEUE_FEATURES,
@@ -415,6 +405,18 @@ def test_a_stored_method_falls_back_on_a_protocol_that_cannot_do_it() -> None:
     assert protocol.flow_mode is True
 
 
+def test_flow_mode_follows_a_change_of_the_features() -> None:
+    """A protocol that gains the queue feature leaves flow mode at the next state update."""
+    protocol = _protocol(PlayerProtocol, "player_queue", NO_QUEUE_FEATURES)
+    assert protocol.flow_mode is True
+
+    protocol._attr_supported_features = set(QUEUE_FEATURES)
+    protocol.invalidate_cache()
+
+    assert protocol.playback_method is PlaybackMethod.PLAYER_QUEUE
+    assert protocol.flow_mode is False
+
+
 @pytest.mark.parametrize(
     ("stored", "flow_mode"),
     [("continuous", True), ("player_queue", False), (None, False), ("track_by_track", False)],
@@ -422,17 +424,6 @@ def test_a_stored_method_falls_back_on_a_protocol_that_cannot_do_it() -> None:
 def test_flow_mode_follows_the_playback_method(stored: str | None, flow_mode: bool) -> None:
     """The protocol plays in flow mode exactly when its playback method is the stream."""
     assert _protocol(PlayerProtocol, stored, QUEUE_FEATURES).flow_mode is flow_mode
-
-
-@pytest.mark.parametrize(
-    ("stored", "flow_mode"),
-    [("continuous", True), ("track_by_track", False), (None, False), ("player_queue", False)],
-)
-def test_msx_bridge_plays_track_by_track_unless_the_stream_is_picked(
-    stored: str | None, flow_mode: bool
-) -> None:
-    """The MSX bridge never gets its next track handed over, so that method falls back."""
-    assert _protocol(MSXPlayer, stored, NO_QUEUE_FEATURES).flow_mode is flow_mode
 
 
 # (kind of protocol, a factory of it with a stored playback method, whether it required flow
@@ -456,14 +447,6 @@ _KINDS: list[tuple[str, Any, bool, bool, bool, str]] = [
         "heos",
     ),
     ("raumfeld", _raumfeld, False, True, True, "raumfeld"),
-    (
-        "msx_bridge",
-        lambda stored: _protocol(MSXPlayer, stored, NO_QUEUE_FEATURES),
-        False,
-        True,
-        False,
-        "msx_bridge",
-    ),
     (
         "sendspin_legacy_clients_allowed",
         lambda stored: _protocol(PlayerProtocol, stored, NO_QUEUE_FEATURES),
@@ -548,6 +531,18 @@ def test_nothing_plays_differently_after_the_upgrade(
 def test_a_sync_group_follows_its_leader(leader_flow_mode: bool, flow_mode: bool) -> None:
     """A sync group shows no playback method and plays in flow mode as its leader does."""
     assert _sync_group(leader_flow_mode).flow_mode is flow_mode
+
+
+def test_a_sync_group_follows_a_new_leader() -> None:
+    """A sync group that gets a leader in flow mode plays in flow mode from the next state update."""
+    group = _sync_group(None)
+    assert group.flow_mode is False
+
+    group.sync_leader = MagicMock(flow_mode=True)
+    group.invalidate_cache()
+
+    assert group.playback_method is PlaybackMethod.CONTINUOUS
+    assert group.flow_mode is True
 
 
 def _names_defined_by(node: ast.stmt) -> set[str]:

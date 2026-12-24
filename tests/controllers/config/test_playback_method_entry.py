@@ -201,26 +201,24 @@ async def test_entry_sits_right_under_the_playback_quality(mass_minimal: MusicAs
 
 
 @pytest.mark.parametrize("features", [QUEUE_FEATURES, NO_QUEUE_FEATURES])
-async def test_continuous_stream_entries_depend_on_the_playback_method(
+async def test_method_specific_entries_depend_on_the_playback_method(
     mass_minimal: MusicAssistant, features: set[PlayerFeature]
 ) -> None:
-    """The settings of a continuous stream apply to that method, also where it is the only one."""
+    """A setting that belongs to one playback method depends on that method being picked."""
     entries = await _protocol_entries(
         mass_minimal, {*features, PlayerFeature.GAPLESS_PLAYBACK}, domain="dlna"
     )
-    continuous = PlaybackMethod.CONTINUOUS.value
 
+    # radio stations and live sources carry their titles with every playback method
     icy_metadata = _entry(entries, CONF_ENABLE_ICY_METADATA)
     assert icy_metadata is not None
-    assert (icy_metadata.depends_on, icy_metadata.depends_on_value) == (
-        CONF_PLAYBACK_METHOD,
-        continuous,
-    )
+    assert icy_metadata.depends_on is None
     crossfade = _entry(entries, CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES.key)
     assert crossfade is not None
-    assert (crossfade.depends_on, crossfade.depends_on_value_not) == (
+    assert (crossfade.depends_on, crossfade.depends_on_value, crossfade.depends_on_value_not) == (
         CONF_PLAYBACK_METHOD,
-        continuous,
+        PlaybackMethod.PLAYER_QUEUE.value,
+        None,
     )
     assert _entry(entries, "flow_mode") is None
     # a continuous stream keeps the sample rate of its first track, without a setting
@@ -244,8 +242,8 @@ async def test_continuous_stream_entries_depend_on_the_playback_method(
             {
                 "track_by_track": "This player gets one stream from Music Assistant that "
                 "carries every track.",
-                "player_queue": 'Only available with "Allow legacy clients" switched off in '
-                "the Sendspin settings.",
+                "player_queue": 'Only available with "Allow older Sendspin devices and apps" '
+                "switched off in the Sendspin settings.",
             },
         ),
         (

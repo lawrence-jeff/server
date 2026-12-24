@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import deque
 from collections.abc import Sequence
 from contextlib import asynccontextmanager, suppress
@@ -57,16 +58,19 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.cache.helpers import forget_cached
 from music_assistant.controllers.tasks.context import (
+    get_current_task,
     report_current_task_failure,
     update_current_task_progress_text,
 )
+from music_assistant.helpers.images import replace_provider_images
 from music_assistant.helpers.playlists import playlist_block_move_steps
+from music_assistant.helpers.util import collect_cooperatively
 
 from .media_capabilities import AudioStreamMixin, MediaCatalogMixin, RecommendationsMixin
 from .provider import Provider
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable
+    from collections.abc import AsyncGenerator, Callable, Iterable
 
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.enums import PlaybackState
@@ -78,20 +82,26 @@ if TYPE_CHECKING:
     from music_assistant.controllers.music.media.base import (
         AudiobookSyncDetails,
         LibraryItemSyncDetails,
+        MediaControllerBase,
         PodcastSyncDetails,
         TrackSyncDetails,
     )
     from music_assistant.controllers.streams.audio_buffer import AudioBuffer
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models.audio_analysis import TrackIdentification
 
 CACHE_CATEGORY_PREV_LIBRARY_IDS: Final[int] = 1
+# a library sync with an unchanged sync marker still runs in full this often, to catch the
+# changes a marker cannot see
+LIBRARY_FULL_SYNC_INTERVAL: Final[int] = 7 * 24 * 3600
 DEFAULT_MAX_CONCURRENT_STREAMS: Final[int] = 5
 # seconds a source-stream slot stays reserved for the queue whose source gave it back,
 # so the next source of that queue finds it: longer than a queue takes to ask for its
 # next track, shorter than another queue's playback start waits for a slot
 STREAM_SLOT_RESERVATION: Final[float] = 5.0
 # a music service stops paging through an artist's discography at this many releases, so
-# one user action never costs a number of requests that grows with the catalogue (usage policy)
+# one user action never costs a number of requests that grows with the catalogue (usage policy);
+# someone scrolling on through the releases gets the next ones this many at a time
 ARTIST_ALBUMS_LIMIT: Final[int] = 100
 # a provider-wide payload change fails every single item, so only the first failures
 # of a sync run are logged in full to keep the (rotating) log file usable
@@ -205,12 +215,14 @@ class ProviderStreamHeldError(ProviderStreamLimitError, ProviderStreamHeldErrorB
 
     translation_key = "provider_stream_held"
 
-    def __init__(self, provider: MusicProvider, holder: PlayerQueue) -> None:
+    def __init__(self, provider: MusicProvider, holder: PlayerQueue, holder_player_id: str) -> None:
         """
         Initialize the error.
 
         :param provider: Provider instance whose source-stream slots are all held.
         :param holder: The queue whose playback holds the slot.
+        :param holder_player_id: The id of the player of that queue, which API clients know the
+            queue by.
         """
         limit = provider.max_concurrent_streams
         assert limit is not None
@@ -221,7 +233,7 @@ class ProviderStreamHeldError(ProviderStreamLimitError, ProviderStreamHeldErrorB
             f"{provider.name} is already playing on {holder.display_name}",
             translation_args=[provider.name, holder.display_name],
             data={
-                "queue_id": holder.queue_id,
+                "queue_id": holder_player_id,
                 "player_name": holder.display_name,
                 "provider_instance": provider.instance_id,
             },
@@ -716,6 +728,24 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         """
         raise NotImplementedError
 
+    async def get_artist_albums_page(
+        self, prov_artist_id: str, page_token: str | None
+    ) -> tuple[list[Album], str | None]:
+        """
+        Get one page of the albums of the given artist.
+
+        A music service overrides this to reach the releases beyond ARTIST_ALBUMS_LIMIT: pages
+        of about ARTIST_ALBUMS_LIMIT releases, newest first, the first page being what
+        get_artist_albums returns. The default returns get_artist_albums as the only page.
+        Only called if provider supports ProviderFeature.ARTIST_ALBUMS.
+
+        :param prov_artist_id: The artist's id on the provider.
+        :param page_token: Where to continue, as returned with the previous page; None for
+            the first page.
+        :return: The albums of the page and the token of the next page, None on the last page.
+        """
+        return await self.get_artist_albums(prov_artist_id), None
+
     async def get_artist_tracks(self, prov_artist_id: str) -> list[Track]:
         """
         Get a list of all tracks for the given artist.
@@ -1177,19 +1207,6 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         A playback that triggers this callback is followed by at least one on_streamed.
         """
 
-    async def hint_next_item(self, playing: StreamDetails, upcoming: StreamDetails) -> None:
-        """
-        Handle a hint about the item that follows the one being streamed.
-
-        Called instead of preparing the upcoming item when the streamed item holds
-        this provider's only stream slot, so a provider that plays a queue itself
-        can line the upcoming item up. It may be called more than once for the same
-        pair; a call for a different upcoming item means the queue changed.
-
-        :param playing: Stream details of the item being streamed.
-        :param upcoming: Stream details of the item that follows it.
-        """
-
     async def on_streamed(
         self,
         streamdetails: StreamDetails,
@@ -1263,6 +1280,21 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         :param item: The updated library item.
         """
 
+    async def on_track_identified(
+        self, prov_track_id: str, identification: TrackIdentification
+    ) -> None:
+        """
+        Handle callback when one of this provider's tracks was identified by its sound.
+
+        Called after an Audio Analysis provider (such as AcoustID) matched the audio of the track
+        to a MusicBrainz recording, and after its ids were written to the library track. The
+        title and artists of the recording are not applied to the library: a provider that
+        trusts them more than what it has itself can use them the next time it reads the track.
+
+        :param prov_track_id: The provider-specific id of the identified track.
+        :param identification: The recording the track was identified as.
+        """
+
     async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:  # noqa: C901, PLR0911, PLR0912
         """
         Browse this provider's items.
@@ -1284,7 +1316,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             ):
                 return artists
             # library items not (yet) synced, fallback to direct retrieval
-            return [x async for x in self.get_library_artists()]
+            return await collect_cooperatively(self.get_library_artists())
         if subpath == "albums":
             if albums := await self.mass.music.albums.library_items(
                 provider=self.instance_id,
@@ -1292,7 +1324,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             ):
                 return albums
             # library items not (yet) synced, fallback to direct retrieval
-            return [x async for x in self.get_library_albums()]
+            return await collect_cooperatively(self.get_library_albums())
         if subpath == "tracks":
             if tracks := await self.mass.music.tracks.library_items(
                 provider=self.instance_id,
@@ -1300,7 +1332,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             ):
                 return tracks
             # library items not (yet) synced, fallback to direct retrieval
-            return [x async for x in self.get_library_tracks()]
+            return await collect_cooperatively(self.get_library_tracks())
         if subpath == "radios":
             if radios := await self.mass.music.radio.library_items(
                 provider=self.instance_id,
@@ -1308,7 +1340,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             ):
                 return radios
             # library items not (yet) synced, fallback to direct retrieval
-            return [x async for x in self.get_library_radios()]
+            return await collect_cooperatively(self.get_library_radios())
         if subpath == "playlists":
             if playlists := await self.mass.music.playlists.library_items(
                 provider=self.instance_id,
@@ -1316,7 +1348,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             ):
                 return playlists
             # library items not (yet) synced, fallback to direct retrieval
-            return [x async for x in self.get_library_playlists()]
+            return await collect_cooperatively(self.get_library_playlists())
         if subpath == "audiobooks":
             if audiobooks := await self.mass.music.audiobooks.library_items(
                 provider=self.instance_id,
@@ -1324,7 +1356,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             ):
                 return audiobooks
             # library items not (yet) synced, fallback to direct retrieval
-            return [x async for x in self.get_library_audiobooks()]
+            return await collect_cooperatively(self.get_library_audiobooks())
         if subpath == "podcasts":
             if podcasts := await self.mass.music.podcasts.library_items(
                 provider=self.instance_id,
@@ -1332,10 +1364,10 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             ):
                 return podcasts
             # library items not (yet) synced, fallback to direct retrieval
-            return [x async for x in self.get_library_podcasts()]
+            return await collect_cooperatively(self.get_library_podcasts())
         if subpath == "sound_effects":
             # sound effects are not library-backed, always retrieve them live
-            return [x async for x in self.get_sound_effects()]
+            return await collect_cooperatively(self.get_sound_effects())
         if subpath == "recommendations" and sub_subpath:
             # recommendations contents listing
             return await self.get_recommendation_items(sub_subpath)
@@ -1474,13 +1506,61 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             raise NotImplementedError
         return []
 
+    async def get_library_sync_marker(self, media_type: MediaType) -> str | None:
+        """
+        Return a marker of the library listing of the given media type.
+
+        Implement this to let a scheduled library sync skip a media type whose listing did not
+        change since its last complete sync. The marker must be cheap to get (a request or two)
+        and change whenever the listing changes, for example its total combined with the id of
+        the newest item. A full sync still runs at least once a week, for changes a marker
+        cannot see.
+        Give no marker for a media type whose items change while the listing stays the same,
+        such as the tracks of a playlist or the episode count of a podcast, unless the marker
+        covers those changes.
+
+        :param media_type: The media type of the library listing.
+        :return: The marker, or None when the provider cannot tell a change cheaply, which makes
+            every run a full sync.
+        """
+        return None
+
     async def sync_library(self, media_type: MediaType) -> None:
-        """Run library sync for this provider."""
-        token = SYNC_RUN_STATE.set(SyncRunState())
+        """
+        Run library sync for this provider.
+
+        :param media_type: The media type to sync.
+        :raises NothingToSync: When a scheduled run finds the library sync marker unchanged
+            since the last complete sync.
+        """
+        marker = await self._fetch_library_sync_marker(media_type)
+        state_key = f"library_sync_state.{media_type.value}"
+        task = get_current_task()
+        started_by_user = task is not None and task.last_run_user_id is not None
+        if marker is not None and not started_by_user:
+            state = await self.mass.cache.get(state_key, provider=self.instance_id)
+            if (
+                state
+                and state["marker"] == marker
+                and time.time() - state["full_sync_at"] < LIBRARY_FULL_SYNC_INTERVAL
+            ):
+                raise NothingToSync
+        # the stored marker stands for the last complete run, which this run replaces
+        await self.mass.cache.delete(state_key, provider=self.instance_id)
+        sync_state = SyncRunState()
+        token = SYNC_RUN_STATE.set(sync_state)
         try:
             await self._run_library_sync(media_type)
         finally:
             SYNC_RUN_STATE.reset(token)
+        # a run with failed items stores no marker, so the next run does not skip them
+        if marker is not None and not sync_state.failures:
+            await self.mass.cache.set(
+                key=state_key,
+                data={"marker": marker, "full_sync_at": time.time()},
+                expiration=LIBRARY_FULL_SYNC_INTERVAL,
+                provider=self.instance_id,
+            )
 
     def report_skipped_sync_item(
         self, media_type: MediaType, item_id: str | None, err: Exception
@@ -1589,7 +1669,8 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             raise UnsupportedFeaturedException(
                 f"Library sync is not supported for {media_type} on {self.instance_id}"
             )
-        return TaskSchedule.hourly(every=12)
+        # a streaming service is asked daily to keep its requests down
+        return TaskSchedule.hourly(every=24 if self.is_streaming_provider else 12)
 
     def library_sync_deletions_enabled(self) -> bool:
         """Return if Library sync deletions is enabled for this provider."""
@@ -1637,6 +1718,22 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             held.cancel()
             for watch in ready_watches:
                 watch.cancel()
+
+    async def _fetch_library_sync_marker(self, media_type: MediaType) -> str | None:
+        """Return the library sync marker of the given media type, None if it is unknown."""
+        try:
+            marker = await self.get_library_sync_marker(media_type)
+        except Exception as err:  # noqa: BLE001 - a failed check must never become a skip
+            self.logger.warning(
+                "Could not check %s library for changes, running a full sync: %s",
+                media_type.value,
+                err,
+            )
+            return None
+        if marker is not None and media_type == MediaType.ALBUM:
+            # the album tracks setting changes what an album sync imports
+            marker = f"{marker}|{self.library_sync_album_tracks_enabled()}"
+        return marker
 
     async def _run_library_sync(self, media_type: MediaType) -> None:  # noqa: PLR0915
         """Sync the given media type into the library and process its deletions."""
@@ -1974,6 +2071,9 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                     prov_item.provider_mappings,
                 )
                 db_id = sync_details.item_id if sync_details else None
+                stored_images: Iterable[MediaItemImage] | None = (
+                    sync_details.images if sync_details else None
+                )
                 # batch all writes for this item into a single commit
                 async with self.mass.music.database.deferred_commit():
                     if not sync_details:
@@ -1982,6 +2082,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                             prov_map.in_library = True
                         library_item = await self.mass.music.albums.add_item_to_library(prov_item)
                         db_id = int(library_item.item_id)
+                        stored_images = library_item.metadata.images
                     elif self._library_item_needs_update(sync_details, prov_item):
                         library_item = await self.mass.music.albums.update_item_in_library(
                             sync_details.item_id, prov_item
@@ -1990,6 +2091,9 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                     else:
                         db_id = sync_details.item_id
                     cur_db_ids.add(db_id)
+                    await self._sync_provider_images(
+                        self.mass.music.albums, db_id, stored_images, prov_item
+                    )
                     if prov_item.favorite is not None:
                         await self.mass.music.favorites.record_from_provider(
                             self.instance_id, MediaType.ALBUM, db_id, prov_item.favorite
@@ -2267,6 +2371,9 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                     ),
                 )
                 db_id = sync_details.item_id if sync_details else None
+                stored_images: Iterable[MediaItemImage] | None = (
+                    sync_details.images if sync_details else None
+                )
                 if not sync_details and not prov_item.available:
                     # skip unavailable tracks
                     # TODO: do we want to search for substitutes at this point ?
@@ -2283,6 +2390,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                             prov_map.in_library = True
                         library_item = await self.mass.music.tracks.add_item_to_library(prov_item)
                         db_id = int(library_item.item_id)
+                        stored_images = library_item.metadata.images
                     elif (
                         self._library_item_needs_update(sync_details, prov_item)
                         # or backfill a missing album(_tracks) link for existing tracks
@@ -2297,6 +2405,9 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                     else:
                         db_id = sync_details.item_id
                     cur_db_ids.add(db_id)
+                    await self._sync_provider_images(
+                        self.mass.music.tracks, db_id, stored_images, prov_item
+                    )
                     if prov_item.favorite is not None:
                         await self.mass.music.favorites.record_from_provider(
                             self.instance_id, MediaType.TRACK, db_id, prov_item.favorite
@@ -2322,6 +2433,11 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
 
     async def _sync_library_podcasts(self) -> set[int]:
         """Sync Library Podcasts to Music Assistant library."""
+        # imported here: the music controller package imports this module
+        from music_assistant.controllers.music.listing_cache import (  # noqa: PLC0415
+            invalidate_listings,
+        )
+
         self.logger.debug("Start sync of Podcasts to Music Assistant library.")
         cur_db_ids: set[int] = set()
         item_count = 0
@@ -2338,6 +2454,16 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                     ),
                 )
                 db_id = sync_details.item_id if sync_details else None
+                # the service's episode count changed
+                episode_count_changed = (
+                    sync_details is not None
+                    and self.mass.music.podcasts.episode_count_to_store(
+                        sync_details.total_episodes,
+                        prov_item.total_episodes,
+                        sync_details.provider_mappings,
+                    )
+                    != sync_details.total_episodes
+                )
                 # batch all writes for this item into a single commit
                 async with self.mass.music.database.deferred_commit():
                     if not sync_details:
@@ -2351,13 +2477,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                         # the genre scan drops any genre link missing from the saved
                         # genres, so new provider genres must be saved to keep their links
                         or not set(prov_item.metadata.genres or ()) <= sync_details.genres
-                        # the service's episode count changed
-                        or self.mass.music.podcasts.episode_count_to_store(
-                            sync_details.total_episodes,
-                            prov_item.total_episodes,
-                            sync_details.provider_mappings,
-                        )
-                        != sync_details.total_episodes
+                        or episode_count_changed
                     ):
                         library_item = await self.mass.music.podcasts.update_item_in_library(
                             sync_details.item_id, prov_item
@@ -2381,6 +2501,9 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                         db_id,
                         fallback_genres,
                     )
+                # the episode listing is assembled anew, also when the episode count is
+                # unchanged: a feed can add an episode and drop another
+                await invalidate_listings(self.mass, prov_item)
                 await asyncio.sleep(0)  # yield to eventloop
             except Exception as err:  # noqa: BLE001 - one bad item must not stop the sync
                 self._handle_sync_item_failure(MediaType.PODCAST, prov_item.uri, err)
@@ -2391,9 +2514,11 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             # the podcast is already collected here, so a feed that fails to deliver its
             # episodes does not make the podcast result set incomplete
             try:
-                # precache podcast episodes
-                async for _ in self.mass.music.podcasts.iter_episodes(str(db_id), "library"):
-                    await asyncio.sleep(0)  # yield to eventloop
+                # precache podcast episodes; a changed episode count means the provider's
+                # own cache of them is outdated
+                async with self.mass.cache.handle_refresh(episode_count_changed):
+                    async for _ in self.mass.music.podcasts.iter_episodes(str(db_id), "library"):
+                        await asyncio.sleep(0)  # yield to eventloop
             except Exception as err:  # noqa: BLE001 - one bad item must not stop the sync
                 self._handle_sync_item_failure(MediaType.PODCAST, prov_item.uri, err)
         return cur_db_ids
@@ -2466,6 +2591,20 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             return True
         # the item's date_added changed on the provider
         return bool(prov_item.date_added and library_item.date_added != prov_item.date_added)
+
+    async def _sync_provider_images(
+        self,
+        controller: MediaControllerBase[Any],
+        db_id: int,
+        stored_images: Iterable[MediaItemImage] | None,
+        prov_item: MediaItemType,
+    ) -> None:
+        """Swap this provider's images stored for a library item for the ones it lists now."""
+        # rows stored before the lookup-key phase-out tag images with the domain
+        own_providers = (self.instance_id, self.domain)
+        prov_images: list[MediaItemImage] = prov_item.metadata.images or []
+        if replace_provider_images(stored_images or [], own_providers, prov_images) is not None:
+            await controller.replace_provider_images(db_id, own_providers, prov_images)
 
     def _playlist_with_provider_details(
         self, library_item: Playlist, prov_item: Playlist

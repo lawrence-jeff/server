@@ -7,11 +7,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import ClientError
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from music_assistant_models.enums import MediaType
+from music_assistant_models.player import PlayerMedia, PlayerSource
+from music_assistant_models.player_queue import PlayerQueue
+from pyatv.auth.hap_pairing import AuthenticationType, parse_credentials
 
 from music_assistant.helpers.timeline_clock import TimelineClock, rate_term_ns
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_DISCOVERY_TYPE,
     RAOP_DISCOVERY_TYPE,
+    AirPlayRemoteCommand,
 )
 from music_assistant.providers.airplay.helpers import (
     _CLI_BINARY_CHECK_TIMEOUT,
@@ -20,15 +26,19 @@ from music_assistant.providers.airplay.helpers import (
     SetMembership,
     cli_clock_args,
     cli_clock_time,
+    convert_hap_credentials,
     default_buffer_depth,
     get_cli_binary,
     get_decoded_property,
     get_model_info,
     is_apple_device,
     is_apple_tv,
+    is_homepod,
+    is_homeview,
     parse_set_membership,
     probe_receiver_info,
     serialize_txt_records,
+    supported_remote_commands,
     supports_airplay2,
     supports_companion_pairing,
 )
@@ -40,19 +50,24 @@ ALAC_48000_24 = 1 << 21
 def test_cli_clock_time_ignores_wall_clock_steps() -> None:
     """A wall clock step does not move the cliairplay timeline."""
     clock = TimelineClock()
-    before = cli_clock_time(clock)
-    with (
-        patch("time.time", return_value=time.time() + 3600),
-        patch("time.time_ns", return_value=time.time_ns() + 3600 * 10**9),
-    ):
-        during = cli_clock_time(clock)
+    with patch("music_assistant.helpers.timeline_clock.raw_clock_ns", return_value=4 * 10**14):
+        before = cli_clock_time(clock)
+        with (
+            patch("time.time", return_value=time.time() + 3600),
+            patch("time.time_ns", return_value=time.time_ns() + 3600 * 10**9),
+        ):
+            during = cli_clock_time(clock)
 
-    assert 0 <= during - before < 1
+    assert during == before
 
 
 def test_cli_clock_time_starts_at_unix_time() -> None:
     """The cliairplay timeline reads as unix time when the clock is created."""
-    assert abs(cli_clock_time(TimelineClock()) - time.time()) < 0.1
+    with (
+        patch("music_assistant.helpers.timeline_clock.raw_clock_ns", return_value=4 * 10**14),
+        patch("time.time_ns", return_value=1_700_000_000 * 10**9),
+    ):
+        assert cli_clock_time(TimelineClock()) == 1_700_000_000
 
 
 @pytest.mark.parametrize("rate_ppb", [0, 857_000, -857_000, 2_000_000])
@@ -366,6 +381,52 @@ def test_home_accessory_is_recognised_as_apple_receiver() -> None:
     assert (manufacturer, model) == ("Apple", "HomeView")
     assert is_apple_device(manufacturer, model)
     assert not is_apple_tv(manufacturer, model)
+    assert is_homeview(manufacturer, model)
+    assert not is_homepod(manufacturer, model)
+
+
+_DACP_ID = "0123456789ABCDEF"
+_ACCESSORY_ID = "2e388006-13ba-4041-9a67-25dd4a43d536"
+
+
+def test_a_streaming_pairing_converts_to_pyatv_credentials() -> None:
+    """The keys of a cliairplay pairing become the HAP credentials pyatv connects with."""
+    controller_key = Ed25519PrivateKey.generate()
+    controller_public = controller_key.public_key().public_bytes_raw()
+    accessory_ltpk = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    airplay_credentials = (
+        controller_key.private_bytes_raw() + controller_public + accessory_ltpk
+    ).hex()
+
+    converted = convert_hap_credentials(airplay_credentials, _DACP_ID, _ACCESSORY_ID)
+
+    assert converted is not None
+    credentials = parse_credentials(converted)
+    assert credentials.type == AuthenticationType.HAP
+    assert credentials.ltpk == accessory_ltpk
+    # pyatv signs pair-verify with the key it builds from the ltsk
+    signing_key = Ed25519PrivateKey.from_private_bytes(credentials.ltsk)
+    assert signing_key.public_key().public_bytes_raw() == controller_public
+    assert credentials.atv_id == _ACCESSORY_ID.encode()
+    assert credentials.client_id == _DACP_ID.encode()
+
+
+@pytest.mark.parametrize(
+    ("airplay_credentials", "controller_id", "accessory_id"),
+    [
+        ("ab" * 95, _DACP_ID, _ACCESSORY_ID),
+        ("ab" * 97, _DACP_ID, _ACCESSORY_ID),
+        ("zz" * 96, _DACP_ID, _ACCESSORY_ID),
+        ("ab" * 96, "", _ACCESSORY_ID),
+        ("ab" * 96, _DACP_ID, ""),
+    ],
+    ids=["short", "long", "not-hex", "no-controller-id", "no-accessory-id"],
+)
+def test_malformed_streaming_credentials_convert_to_nothing(
+    airplay_credentials: str, controller_id: str, accessory_id: str
+) -> None:
+    """Credentials that are not a cliairplay pairing give no pyatv credentials."""
+    assert convert_hap_credentials(airplay_credentials, controller_id, accessory_id) is None
 
 
 # The TXT keys of an Apple TV and its HomePod, idle and while senders play to the set
@@ -469,3 +530,141 @@ def test_a_homepod_of_a_pair_that_an_apple_tv_uses_belongs_to_its_set() -> None:
     )
 
     assert parse_set_membership(record) == SetMembership(_SET_ID, 1, 3, "Study")
+
+
+_TRACK = PlayerMedia(uri="library://track/1", media_type=MediaType.TRACK, duration=180)
+_RADIO = PlayerMedia(uri="library://radio/1", media_type=MediaType.RADIO)
+_ALL_COMMANDS = [
+    AirPlayRemoteCommand.PLAY,
+    AirPlayRemoteCommand.PAUSE,
+    AirPlayRemoteCommand.NEXT,
+    AirPlayRemoteCommand.PREVIOUS,
+    AirPlayRemoteCommand.SEEK,
+    AirPlayRemoteCommand.SHUFFLE,
+    AirPlayRemoteCommand.REPEAT,
+]
+
+
+def _queue(items: int = 3, *, is_dynamic: bool = False) -> PlayerQueue:
+    """Return a queue that plays, holding the given number of items."""
+    return PlayerQueue(
+        queue_id="queue",
+        active=True,
+        display_name="Queue",
+        available=True,
+        items=items,
+        is_dynamic=is_dynamic,
+    )
+
+
+@pytest.mark.parametrize(
+    ("playing", "media", "commands"),
+    [
+        (_queue(), _TRACK, _ALL_COMMANDS),
+        (None, None, _ALL_COMMANDS[:5]),
+        (
+            _queue(),
+            PlayerMedia(uri="library://track/2", media_type=MediaType.TRACK),
+            [command for command in _ALL_COMMANDS if command != AirPlayRemoteCommand.SEEK],
+        ),
+        (
+            _queue(items=1),
+            _TRACK,
+            [
+                AirPlayRemoteCommand.PLAY,
+                AirPlayRemoteCommand.PAUSE,
+                AirPlayRemoteCommand.SEEK,
+                AirPlayRemoteCommand.SHUFFLE,
+                AirPlayRemoteCommand.REPEAT,
+            ],
+        ),
+        (
+            _queue(),
+            _RADIO,
+            [
+                AirPlayRemoteCommand.PLAY,
+                AirPlayRemoteCommand.STOP,
+                AirPlayRemoteCommand.NEXT,
+                AirPlayRemoteCommand.PREVIOUS,
+            ],
+        ),
+        (_queue(items=1), _RADIO, [AirPlayRemoteCommand.PLAY, AirPlayRemoteCommand.STOP]),
+        (
+            _queue(),
+            PlayerMedia(uri="spotify_connect://source", media_type=MediaType.AUDIO_SOURCE),
+            _ALL_COMMANDS[:4],
+        ),
+        (_queue(is_dynamic=True), _TRACK, _ALL_COMMANDS[:5]),
+    ],
+    ids=[
+        "queue",
+        "nothing_known",
+        "track_of_unknown_length",
+        "single_track",
+        "radio_stations",
+        "single_radio_station",
+        "audio_source",
+        "dynamic_queue",
+    ],
+)
+def test_a_queue_offers_what_it_can_do(
+    playing: PlayerQueue | None, media: PlayerMedia | None, commands: list[AirPlayRemoteCommand]
+) -> None:
+    """
+    A queue offers next and previous with more than one item, and seek within a known length.
+
+    Shuffle and repeat are left out for a stream without an end and for a queue that orders
+    itself, and radio stops.
+    """
+    assert supported_remote_commands(playing, media) == commands
+
+
+def test_a_receiver_that_keeps_its_first_list_gets_next_and_previous() -> None:
+    """A receiver that keeps the first list of its session gets them also for a single item."""
+    assert supported_remote_commands(_queue(items=1), _RADIO, keeps_first_list=True) == [
+        AirPlayRemoteCommand.PLAY,
+        AirPlayRemoteCommand.STOP,
+        AirPlayRemoteCommand.NEXT,
+        AirPlayRemoteCommand.PREVIOUS,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "media", "commands"),
+    [
+        (
+            PlayerSource(id="input", name="Turntable"),
+            None,
+            [AirPlayRemoteCommand.PLAY, AirPlayRemoteCommand.STOP],
+        ),
+        (
+            PlayerSource(id="input", name="TV", passive=True),
+            None,
+            [AirPlayRemoteCommand.STOP],
+        ),
+        (
+            PlayerSource(
+                id="app",
+                name="App",
+                can_play_pause=True,
+                can_seek=True,
+                can_next_previous=True,
+                can_shuffle=True,
+                can_repeat=True,
+            ),
+            _TRACK,
+            _ALL_COMMANDS,
+        ),
+        (
+            PlayerSource(id="app", name="App", passive=True, can_play_pause=True),
+            _RADIO,
+            [AirPlayRemoteCommand.PLAY, AirPlayRemoteCommand.STOP],
+        ),
+    ],
+    ids=["live_input", "passive_input", "app_that_does_everything", "radio_in_an_app"],
+)
+def test_a_source_offers_what_it_supports(
+    source: PlayerSource, media: PlayerMedia | None, commands: list[AirPlayRemoteCommand]
+) -> None:
+    """A source offers only what it can do, and stop where it cannot be paused."""
+    assert supported_remote_commands(source, media) == commands

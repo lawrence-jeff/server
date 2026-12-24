@@ -38,7 +38,10 @@ steady stream in the source's own format.
   client starts streaming, so the stream details wait for its first audio
   (falling back to 48 kHz / 24-bit / stereo when none arrives). The bridge
   keeps converting to that declared format when the source later restarts
-  in another one, so the stream never changes format mid-play.
+  in another one, so the stream never changes format mid-play. A source
+  wider than stereo sends its channels in the FLAC order, so the stream
+  details name that layout for FFmpeg, whose default order for 3 and 4
+  channels differs.
 - **Clock bridge.** The client's capture clock (its ADC) and the consuming
   player's clock drift relative to each other, and capture timestamps can be
   gappy. The bridge holds a target latency of 500 ms and folds drift
@@ -128,7 +131,7 @@ The design, and the reasons behind it, are in [CALIBRATION.md](CALIBRATION.md).
                  ▼                  ▼                  ▼
           ┌───────────┐      ┌───────────┐      ┌───────────┐
           │  Browser  │      │ Mobile App│      │  Hardware │
-          │ (WebRTC)  │      │ (WebRTC)  │      │(WebSocket)│
+          │(webserver)│      │(webserver)│      │(WebSocket)│
           └───────────┘      └───────────┘      └───────────┘
 ```
 
@@ -149,126 +152,41 @@ This is suitable for:
 - Native apps with direct network access
 - Development and testing
 
-### 2. WebRTC Connection (Remote/NAT Traversal)
+### 2. Through the Music Assistant webserver (browsers and apps)
 
-For web browsers and mobile apps that need to work across networks (including when accessing Music Assistant remotely), we use WebRTC DataChannels. The signaling happens through the authenticated MA API WebSocket connection.
+A client that only reaches the Music Assistant webserver, such as the web player in the frontend, connects through that webserver, which forwards the connection to the Sendspin server and passes the Sendspin protocol messages on unchanged in both directions.
 
-#### WebRTC Connection Flow
+| Route | Used when | Sign-in |
+|-------|-----------|---------|
+| `ws://<ma-server-ip>:8095/sendspin` | The client talks to the webserver directly | The first message is `{"type": "auth", "token": "<access token>"}`, answered with `{"type": "auth_ok"}` |
+| The same route behind Home Assistant Ingress | Music Assistant is opened from Home Assistant | Home Assistant signs the request in, so the client sends no token |
+| The `sendspin` data channel of a remote access session | The client connects over [remote access](../../controllers/webserver/README.md#remote-access-webrtc) | The user signed in on that session's API channel. A data channel opened before that sign-in is connected once it is done, and closed when it does not come within 10 seconds |
 
-```
-┌──────────────┐                    ┌─────────────────┐
-│   Client     │                    │   MA Server     │
-│  (Browser)   │                    │                 │
-└──────┬───────┘                    └────────┬────────┘
-       │                                     │
-       │  1. sendspin/ice_servers            │
-       │────────────────────────────────────▶│
-       │                                     │
-       │  ICE servers (STUN/TURN)            │
-       │◀────────────────────────────────────│
-       │                                     │
-       │  2. Create RTCPeerConnection        │
-       │     Create DataChannel              │
-       │                                     │
-       │  3. sendspin/connect {offer}        │
-       │────────────────────────────────────▶│
-       │                                     │ Create RTCPeerConnection
-       │                                     │ Connect to local Sendspin
-       │  {session_id, answer, ice}          │
-       │◀────────────────────────────────────│
-       │                                     │
-       │  4. sendspin/ice {candidate}        │
-       │────────────────────────────────────▶│
-       │                                     │
-       │  5. DataChannel opens               │
-       │◀═══════════════════════════════════▶│
-       │     Sendspin protocol messages      │
-       │                                     │
-```
+The player that connects over such a connection is made available to the API connections of the same browser or app: the ones signed in with the same access token, or the API channel of the same remote access session. Over Ingress, where the client sends no token, it tells which browser it is with `{"type": "auth", "ingress_client_key": "<key>"}` as its first message, the same key it passes on its API connection. [The webserver README](../../controllers/webserver/README.md#browser-and-app-players) describes how.
 
-#### API Commands for WebRTC
-
-The Sendspin provider registers these API commands for WebRTC signaling:
-
-| Command | Parameters | Description |
-|---------|------------|-------------|
-| `sendspin/ice_servers` | None | Get ICE server configurations (STUN/TURN). Returns HA Link TURN servers if available. |
-| `sendspin/connect` | `offer: {sdp, type}` | Initiate WebRTC connection with SDP offer. Returns `{session_id, answer, ice_candidates}`. |
-| `sendspin/ice` | `session_id, candidate` | Exchange ICE candidates for NAT traversal. |
-| `sendspin/disconnect` | `session_id` | Clean up WebRTC session. |
-
-### ICE Server Configuration
-
-The provider automatically provides optimal ICE servers:
-
-1. **Home Assistant Link TURN servers** (if HA Link is available with active subscription)
-   - Provides reliable connections through firewalls and symmetric NAT
-   - Requires HA 2025.12.0b6 or later
-
-2. **Public STUN servers** (fallback)
-   - `stun:stun.l.google.com:19302`
-   - `stun:stun.cloudflare.com:3478`
-   - `stun:stun.home-assistant.io:3478`
+The webserver forwards the connection with the roles its user may use. The `controller` role, which carries the playback commands, is left out for a user who may not control players (such as a guest). Such a player still plays and shows what is playing.
 
 ## Implementing a Sendspin Client
 
 ### Web Browser (TypeScript/JavaScript)
 
-For web browsers, use the WebRTC approach with the MA API for signaling:
+A browser connects through the webserver and signs in with its first message:
 
 ```typescript
-// 1. Get ICE servers from the server
-const iceServers = await api.sendCommand("sendspin/ice_servers");
+const socket = new WebSocket("ws://192.168.1.100:8095/sendspin");
 
-// 2. Create RTCPeerConnection
-const peerConnection = new RTCPeerConnection({ iceServers });
-
-// 3. Create DataChannel
-const dataChannel = peerConnection.createDataChannel("sendspin", {
-  ordered: true,
-});
-
-// 4. Create and send offer
-const offer = await peerConnection.createOffer();
-await peerConnection.setLocalDescription(offer);
-
-const response = await api.sendCommand("sendspin/connect", {
-  offer: { sdp: offer.sdp, type: offer.type },
-});
-
-// 5. Set remote description (answer)
-await peerConnection.setRemoteDescription(
-  new RTCSessionDescription(response.answer)
-);
-
-// 6. Add ICE candidates from server
-for (const candidate of response.ice_candidates) {
-  await peerConnection.addIceCandidate(new RTCIceCandidate(candidate));
-}
-
-// 7. Handle local ICE candidates
-peerConnection.onicecandidate = (event) => {
-  if (event.candidate) {
-    api.sendCommand("sendspin/ice", {
-      session_id: response.session_id,
-      candidate: {
-        candidate: event.candidate.candidate,
-        sdpMid: event.candidate.sdpMid,
-        sdpMLineIndex: event.candidate.sdpMLineIndex,
-      },
-    });
-  }
+socket.onopen = () => {
+  socket.send(JSON.stringify({ type: "auth", token: accessToken }));
 };
 
-// 8. Use dataChannel for Sendspin protocol
-dataChannel.onopen = () => {
-  // DataChannel ready - use sendspin-js library
+socket.onmessage = (event) => {
+  // After {"type": "auth_ok"} the socket carries the Sendspin protocol
 };
 ```
 
 ### Mobile Apps
 
-Mobile apps can use the same WebRTC approach for reliable connectivity across networks. The connection is established through the authenticated MA API, so no additional authentication is needed for the Sendspin connection itself.
+Mobile apps have the same options: the direct connection or the webserver route on the local network, and the `sendspin` data channel of their remote access session when they are away from home.
 
 ### Hardware Devices
 
@@ -293,6 +211,36 @@ Sendspin players support:
 - **Metadata display** - Track info, artwork, progress
 - **Playback control** - Play, pause, stop, next, previous
 - **Repeat/Shuffle** - Queue control from clients, or control of the external source that plays, such as Spotify Connect. Clients are not offered the commands that source cannot do
+
+## Sending ahead
+
+A session sends its audio up to 30 seconds ahead of play time, which carries a remote
+player through a stall of its network. A source that hands its audio over just-in-time
+(`StreamDetails.is_realtime`: Spotify on its Soloist backend, YouTube Music) delivers only a
+little faster than it plays, and on a queue that crossfades the streams controller holds the
+end of such a track back for the fade out of what that source delivered beyond what the
+session read of it. So on such a queue, for a track from such a source the session starts with
+a send-ahead of 5 seconds for the first 5 minutes it streams that track, which then grows
+evenly to the 30 seconds over the next 10 minutes. The source gets ahead of the session, and
+the first track changes fade the way they do on a player that reads at play time. On a queue
+that does not crossfade, the session sends 30 seconds ahead of every source.
+
+A session that starts within 5 minutes of a DSP save of one of its players
+(`DSP_LIVE_AFTER_SAVE_SECONDS`) sends less ahead, so that the next DSP change is heard soon:
+2 seconds, or the longest minimum buffer or required lead of a member plus 1 second when that
+is more (`_switching_buffer_limit_us`). It goes back to 30 seconds once no member had a save
+for 5 minutes, and a session that started with the long buffer keeps it and restarts for a
+DSP change. A loudness filter is the exception: when a volume change moves its bass boost, the
+session hands the new boost over without a restart also with the long buffer, where it is heard
+once the audio already sent has played, up to 30 seconds later.
+
+The push stream schedules new audio at least the lead its players need ahead of now (the
+longest required lead time or minimum buffer of a member, such as a bridge that starts its
+device), and moves the play timeline of every player on when audio comes later than that. All
+players then play a gap, in sync. So the send-ahead of a just-in-time source is always at
+least 2 seconds more than that lead: the source may stall that long, as it does at the cold
+start of its next track, without a gap. A move of the play timeline after the start of a
+stream is logged as a warning, at most once a minute.
 
 ## Announcements
 
@@ -346,16 +294,23 @@ clip as a stream.
   itself: a volume that goes through another control (an amplifier, a Home Assistant
   entity) is set at the time of the audio, and the music is not turned down further for
   it. A player without a volume to set gets the clip at the level it plays at.
+- **Bridged players.** A bridge takes the timed clear only when it can take back audio it
+  handed its player: the AirPlay bridge does (see the Sendspin Bridge section of the AirPlay
+  README), the squeezelite and Chromecast bridges do not. A group with an AirPlay speaker
+  gets the mix on all its members; the cut is no closer than the bridge needs (its replace
+  lead, how far ahead its speaker was sent audio already, next to its start lead). A
+  session with a bridge that takes no timed clear offers no mix, and its players announce
+  through the output they ride on. So does a bridged player that plays alone, when that
+  output mixes announcements itself (AirPlay): it needs no cut, so the clip starts sooner.
 - **The offer, and when it cannot be mixed in.** A player offers the announcement while
-  its session plays, for a player that plays alone or whose group player announces. Not
-  with a bridged player in the session, which takes no timed clear and announces through
-  the output it rides on. The offer is part of the features of the player, which are read
-  all the time, also by the session while it resolves the channel of a player. So it only
-  looks at what is at hand, and whether the mix can start is checked when the
-  announcement is asked for: the lead of the players, the audio that can be replaced and
-  how long the announcement would wait. When it cannot, or the mix is lost before any of
-  it was sent (the playback ended or changed its audio format while the clip was
-  rendered, or the players refused the cut), the call raises
+  its session plays, for a player that plays alone or whose group player announces, with
+  the exceptions for bridged players above. The offer is part of the features of the
+  player, which are read all the time, also by the session while it resolves the channel
+  of a player. So it only looks at what is at hand, and whether the mix can start is
+  checked when the announcement is asked for: the lead of the players, the audio that can
+  be replaced and how long the announcement would wait. When it cannot, or the mix is lost
+  before any of it was sent (the playback ended or changed its audio format while the clip
+  was rendered, or the players refused the cut), the call raises
   `NativeAnnouncementUnavailable` and the players controller plays the announcement with
   its default implementation.
 - **End.** The volume is put back and the call returns by the audio as it was sent: when
@@ -367,7 +322,7 @@ clip as a stream.
 
 | File | Description |
 |------|-------------|
-| `provider.py` | Main provider class, handles WebRTC signaling and server lifecycle |
+| `provider.py` | Main provider class: the Sendspin server lifecycle, its clients and their pairing |
 | `player.py` | Player implementation with playback, grouping, and metadata handling |
 | `playback.py` | Playback pipeline with DSP channel processing and timed frame commits |
 | `announce.py` | Announcements mixed into playback: which session, the volume around the clip |
@@ -383,7 +338,6 @@ clip as a stream.
 ## Dependencies
 
 - `aiosendspin` - Async Sendspin protocol implementation
-- `aiolibdatachannel` - WebRTC implementation for Python (used for WebRTC bridging)
 - `PIL/Pillow` - Image processing for artwork
 
 ## Players
@@ -408,7 +362,9 @@ External players are registered programmatically via `server_api.register_extern
 3. The Sendspin provider creates a `SendspinPlayer` for this client, with the id of the bridged protocol as its underlying protocol
 4. That Sendspin protocol is a derived audio protocol: it attaches to the player of the protocol it rides on, also while that protocol is away (through the player its record names), and is an available output only while that protocol is attached
 
-A client whose record says it rides on another protocol is that bridge again when it connects before its bridge is set up, as the Sendspin Cast receiver app does after a restart: it is no browser player of its own then, although it reports as one.
+A client whose record says it rides on another protocol is that bridge again when it connects before its bridge is set up, as the Sendspin Cast receiver app before sendspin-js 6 did after a restart: it is no browser player of its own then, although it reports as one.
+
+The Sendspin Cast receiver app on sendspin-js 6 connects encrypted under its own key, which it creates on each launch, and cannot take the bridge client id. The Chromecast bridge asks the app for that key and its pairing token after each launch and when it finds the app running, and hands both to `bind_bridge_receiver`. It takes over an app it finds running only when the app reports the key stored for it, so an app another server launched is left alone until this server launches its own. The provider binds the key to the bridge client in aiosendspin (`bind_external_player_key`), so the app's connections are that client, and pairs the app with its token as soon as it connects (`BridgeReceiverAutoPairer`), so it plays with "Allow older Sendspin devices and apps" off. The pairing record stays under the key, which the provider stores with the output (`bridge_receiver_key`): a new key drops the record of the one before, also after a restart, and the record goes when the bridge is removed for good. The bridge reports the app ready only once its connection is paired.
 
 The bridge managers (`SendspinBridgeManagerBase` in `bridge_manager.py`, subclassed by the AirPlay, squeezelite and Chromecast bridges) keep a bridge for the protocol that carries the Sendspin output of its player, for as long as that protocol is attached and the output is switched on. The interface they offer the bridged providers takes the protocol id of the bridged protocol.
 
@@ -416,7 +372,7 @@ A player has one Sendspin output, however many of its protocols can be bridged: 
 
 A device has one output also while its protocols sit on two players: a bridge gets no output of its own while another player has the client id it would register under, in either form of the MAC address of the device, as a stored output or as the client of its bridge. It takes the id once that player lets go of it, such as when that player is removed for good. A player removed while none of its protocols is loaded (its device away since the start) wakes nobody: the other player takes the id at its next evaluation, such as when one of its protocols reconnects. Two players that each have an output of the device stored keep both; whichever bridge registers first has the device while it holds the client, and the other waits for it. Unlinking the protocol that carries the output from its player moves the record along, as every protocol riding on it moves.
 
-Which protocol carries the output is decided in one place (`select_carrier`): the first in `BRIDGE_ORDER` (squeezelite, AirPlay, Chromecast) that holds it. A protocol the user has switched on holds the output when its manager says it qualifies while it is attached, and when it is the stored carrier while it is away or its provider still loads. So a speaker that is merely off keeps its place, while a protocol the user switched off, or whose provider is disabled, lets the next one take the output over. A protocol that never carried the output holds no place while it is away, because whether it qualifies is only known with its device there.
+Which protocol carries the output is decided in one place (`select_carrier`): the one that holds it with the best (lowest) `bridge_priority`, which each `SendspinBridgeManagerBase` subclass declares (squeezelite 10, AirPlay 20, Chromecast 30, 100 when a manager declares none). A protocol whose provider still loads comes first, as its priority is only known once its provider is loaded. A protocol the user has switched on holds the output when its manager says it qualifies while it is attached, and when it is the stored carrier while it is away or its provider still loads. So a speaker that is merely off keeps its place, while a protocol the user switched off, or whose provider is disabled, lets the next one take the output over. A protocol that never carried the output holds no place while it is away, because whether it qualifies is only known with its device there.
 
 A hand-over never removes or creates the record. Under a lock per player, one step without a suspension lets the record follow its carrier (the carrier it names, the static delay of that carrier and what Chromecast asks for, below); then the bridge of the carrier before stops and the bridge of the new one registers under the same client id. The static delay is kept per carrier: the delay set for the carrier before is put aside in the record (`sendspin_bridge_static_delays`, by protocol id), and the one set while the new carrier had the output before comes back; without one, the default of the new bridge applies.
 
@@ -481,26 +437,38 @@ exists.
 
 ## Multi-channel players
 
-A multi-channel player combines Sendspin speakers into one player, each speaker on a channel of
+A multi-channel player combines Sendspin speakers into one player, each speaker on channels of
 its own (`players/create_multi_channel_player`, offered through
-`ProviderFeature.CREATE_MULTI_CHANNEL_PLAYER`). The layouts are a stereo pair, a stereo pair with
-a subwoofer (2.1) and one speaker on the center channel with a subwoofer (1.1); the speakers other
-than the subwoofer are its main speakers. `players/multi_channel_layouts` lists the layouts with
-their channels in order.
+`ProviderFeature.CREATE_MULTI_CHANNEL_PLAYER`). A speaker plays one channel, or front left and
+front right when it takes two-channel audio (one of its formats has two channels); on front left
+and right it is streamed in a two-channel format, in the codec of its first one when the codec
+it is streamed in has none. The layout of a set is every channel of its at least two speakers,
+each once. The layouts are a stereo pair,
+a stereo pair or one speaker on front left and right with a subwoofer (2.1) and one speaker on
+the center channel with a subwoofer (1.1); the speakers other than the subwoofer are its main
+speakers. `players/multi_channel_layouts` lists the layouts with their channels in order. A new
+set of one speaker on the center channel with a subwoofer plays front left and right on that
+speaker when it takes two-channel audio; a stored 1.1 set keeps its channels until the user
+changes them.
 
 - The player is a silent server-side client, like a virtual player, with a stored protocol
   `sendspin_mc_<group id>`. Its record holds the group id (32 random bytes in base64url, as the
-  Sendspin spec defines it) and per speaker its client id, name, channel and output delay
-  (`speaker_<n>_*`). Combining removes the own Sendspin protocol of each speaker; a player that
-  has no other protocol left goes with it.
-- Only the player writes its record. Its group id and the client id, name and channel of each
+  Sendspin spec defines it) and per speaker its client id, name, channels and output delay
+  (`speaker_<n>_*`). `speaker_<n>_channel` lists the channels in the order of the stream of the
+  speaker; a single string reads as a list of that one channel. Combining removes the own
+  Sendspin protocol of each speaker; a player that has no other protocol left goes with it.
+- Only the player writes its record. Its group id and the client id, name and channels of each
   speaker have no config entries, so a config save keeps them as they are. Each speaker has
   these entries:
   - `speaker_<n>_state`: a label that says whether the speaker is online.
   - `speaker_<n>_display_name`: a label with the name of the speaker.
-  - `speaker_<n>_channel_setting`: the channel the user sets, which the player takes into its
-    record, swapping with the speaker that had that channel; a value that is no channel of the
-    layout changes nothing, and neither do channels set in one save that make up no layout.
+  - `speaker_<n>_channel_setting`: the channels the user sets, as one choice
+    (`front_left||front_right` for left and right together), which the player takes into its
+    record, swapping with the speaker that had them. The choices are the channels of each
+    speaker it can swap with, and for the main speaker of a speaker with a subwoofer also center
+    or left and right; two channels only for a speaker that takes two-channel audio. A value
+    that is no choice changes nothing, and neither do channels set in one save that make up no
+    layout.
   - `speaker_<n>_output_delay`: the output delay of the speaker, which also follows a delay the
     speaker reports itself.
 - A set with a subwoofer has the settings of its crossover, above its speakers: whether the
@@ -514,7 +482,8 @@ their channels in order.
   out: a group lists the set.
 - The session of the leader gives each speaker a pipeline of its own: the DSP of the set, then
   the channel of the speaker, while it is in the group of the set. The subwoofer and a center
-  speaker play the mono sum. The streams controller adds the crossover: the subwoofer is
+  speaker play the mono sum, and a speaker on front left and right the stereo signal as it is.
+  The streams controller adds the crossover: the subwoofer is
   low-passed at the crossover frequency, unless it has a crossover of its own, and plays at its
   level; a main speaker is high-passed there while the subwoofer plays, unless the user lets the
   main speakers play the full range. Both filters are Linkwitz-Riley filters of 24 dB/octave,
@@ -524,22 +493,26 @@ their channels in order.
   it reports the mono sum of a center speaker, and a player that splits the bass is never shown
   as bit perfect.
 - While a main speaker is away the other main speakers play every channel, and while the
-  subwoofer is away the main speakers play the full range; such a change starts the stream
-  again, as a DSP change does. A set is unavailable while none of its main speakers is
-  connected, and the playback it leads stops then. The subwoofer is in the group only while a
+  subwoofer is away the main speakers play the full range. In a session that sends less ahead
+  after a DSP save of the set (see [Sending ahead](#sending-ahead)) the speakers that play on
+  switch to their new channels without a restart; in any other session such a change starts the
+  stream again. A set is unavailable while none of its main speakers is connected, and the
+  playback it leads stops then. The subwoofer is in the group only while a
   main speaker is, so it never plays on alone, also not for a player the set follows; it is
   back with the first main speaker. The silent client gets no pipeline and does not count for
   the sample rate of the session.
 - A speaker is away while it is disconnected, and while it is out of the group of its set. One
+  that is unavailable when the set takes its speakers joins once it reports available again. One
   that leaves by itself, as it is unavailable or went to a group of its own, comes back at the
   next playback session, or when it moves back into the group by itself; its switch finds that
-  group also while the set is alone in it. One that the group of another player takes (its
-  switch) is taken back at once.
+  group also while the set is alone in it. The switch of a speaker in its set moves the whole
+  set, and in the group of another player the set follows that player as a member.
 - One volume: a level set on the set goes to every speaker, and a level a speaker reports itself
-  goes to the others. A speaker that reports back a level the set sent changes nothing.
+  goes to the others. A speaker that reports back a level the set sent changes nothing. A speaker
+  reports its volume and mute together, so the one it repeats unchanged changes nothing either.
 - A speaker can be added to a set (`players/add_multi_channel_speaker`) and removed from it
   (`players/remove_multi_channel_speaker`, by its number), as long as the speakers make up a
-  layout: a subwoofer goes into a stereo pair and out again. Adding takes the speaker as combining
+  layout: a subwoofer goes into a stereo pair and out again, but stays with a single speaker. Adding takes the speaker as combining
   does; removing lets it go as taking apart does, and the speakers after it move up a number with
   all their `speaker_<n>_*` values, so the numbers stay without a gap.
 - Taking a set apart is removing its player: its speakers register as clients of their own again,
@@ -547,7 +520,8 @@ their channels in order.
   is refused.
 - The set is also stored on each of its speakers that lets a server store its multichannel group
   (`set_multichannel_group` of the Sendspin spec), so another Sendspin server finds it too: the
-  group id, the name of the set (at most 64 bytes) and the channel of that speaker. A speaker
+  group id, the name of the set (at most 64 bytes) and the channels of that speaker, in the
+  order of its stream. A speaker
   gets it when the set takes it, also when it connects again, after a change of the channels or
   the name, and when it reports another group or none: the record of the set wins. A speaker
   gets a group at most once per connection, so one that answers late gets no second copy, and
@@ -574,12 +548,12 @@ their channels in order.
   speakers themselves set it up, become the multi-channel player of that group by themselves, as
   combining makes it, with the group id, the name (else the names of the speakers) and the
   channels they report. That happens only when every connected speaker that reports the group
-  reports one channel, can go up in a set and was never let go of that group here (in either
-  state), and their channels make up a layout. So a set taken apart here stays apart, also when
+  reports channels it can play (as above), can go up in a set and was never let go of that group
+  here (in either state), and their channels make up a layout. So a set taken apart here stays apart, also when
   another server that still holds it stores its group on the speakers again. A speaker whose
   partner is not connected stays a player of its own until it is, and speakers whose reports
   make up no layout stay as they are, with nothing stored on them. A speaker that reports the
-  group of a set the provider holds joins it on the same terms when its channel makes up a
+  group of a set the provider holds joins it on the same terms when its channels make up a
   layout with the speakers of the set, such as a subwoofer that connects later. A
   group reported by speakers that do not let a server store it is combined all the same, and
   never written to them. When combining such a group fails, its speakers are players of their
