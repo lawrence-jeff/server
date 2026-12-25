@@ -50,7 +50,9 @@ def _handler(
     handler._device_reports = DeviceReports()
     mass = MagicMock()
     mass.player_queues.get.return_value = (
-        SimpleNamespace(state=state, items=items, current_index=None, is_dynamic=dynamic)
+        SimpleNamespace(
+            state=state, items=items, current_index=None, is_dynamic=dynamic, shuffle_enabled=False
+        )
         if queue
         else None
     )
@@ -384,6 +386,49 @@ async def test_replacing_with_a_list_counts_from_the_start_of_the_queue() -> Non
     )
     await _queue_list(handler, QueueOption.REPLACE, 2)
     handler.mass.player_queues.play_index.assert_awaited_once_with(queue_id=PLAYER, index=2)
+
+
+def _plays_alone(handler: Any) -> None:
+    """Make the device play its own queue, outside any group."""
+    handler.mass.player_queues.get_active_queue.return_value = SimpleNamespace(queue_id=PLAYER)
+    handler.mass.player_queues.player_id_for.side_effect = lambda queue_id: queue_id
+    handler.mass.players.get_player.return_value = SimpleNamespace(group_members=[])
+
+
+@pytest.mark.parametrize("shuffle", [False, True])
+async def test_a_list_played_from_a_later_song_is_started_once(shuffle: bool) -> None:
+    """The list is queued as play next and only play_index starts it, so one stream starts."""
+    handler = _handler()
+    _plays_alone(handler)
+    handler.mass.player_queues.get.return_value.shuffle_enabled = shuffle
+    handler.mass.player_queues.items.return_value = _queued(
+        "library://track/0", "library://track/1", "library://track/2"
+    )
+    await _queue_list(handler, QueueOption.PLAY, 2)
+    kwargs = handler.mass.player_queues.play_media.await_args.kwargs
+    assert (kwargs["option"], kwargs["shuffle"]) == (QueueOption.NEXT, shuffle)
+    handler.mass.player_queues.play_index.assert_awaited_once_with(queue_id=PLAYER, index=2)
+    assert handler.cli.push_show_briefly.call_args.kwargs["text"] == ["Now Playing", "T2"]
+
+
+@pytest.mark.parametrize("play_index", [None, 0])
+async def test_a_list_played_from_its_first_song_is_still_played(play_index: Any) -> None:
+    """With no jump to follow, PLAY starts the list itself."""
+    handler = _handler()
+    _plays_alone(handler)
+    await _queue_list(handler, QueueOption.PLAY, play_index)
+    kwargs = handler.mass.player_queues.play_media.await_args.kwargs
+    assert (kwargs["option"], kwargs["shuffle"]) == (QueueOption.PLAY, None)
+
+
+async def test_a_device_in_a_group_plays_a_list_from_a_later_song_with_play() -> None:
+    """Play next would go to the group's queue, so a grouped device keeps PLAY."""
+    handler = _handler()
+    _plays_alone(handler)
+    handler.mass.players.get_player.return_value = SimpleNamespace(group_members=["other"])
+    handler.mass.player_queues.items.return_value = _queued("library://track/0")
+    await _queue_list(handler, QueueOption.PLAY, 1)
+    assert handler.mass.player_queues.play_media.await_args.kwargs["option"] == QueueOption.PLAY
 
 
 async def test_a_list_menu_play_now_starts_without_jumping() -> None:

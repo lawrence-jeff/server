@@ -2332,15 +2332,28 @@ class BrowseLibraryHandler:
         queue = self.mass.player_queues.get(self._queue_id(player_id))
         had_items = queue is not None and int(queue.items) > 0
         old_current = queue.current_index if queue is not None else None
+        # play_index is only sent for a song inside a list (a tap, or "Play Album from here");
+        # the list menu's own Play Now rows omit it, so the jump is skipped.
+        idx = int(play_index) if play_index is not None else 0
+        load_option = queue_option
+        control = self._control_queue(player_id)
+        if queue_option == QueueOption.PLAY and idx and control is not None and not control[1]:
+            # A play that jumps to a later song loads the list as play next, which inserts it at
+            # the same place without starting it, so play_index starts the one stream. A PLAY
+            # would start the first song too, and its stream, replaced 0.2s later, can make the
+            # player start the song after the chosen one. The shuffle is passed on because play
+            # next only shuffles its batch on request. A device in a group keeps PLAY: play next
+            # would go to the group's queue.
+            load_option = QueueOption.NEXT
         await self.mass.player_queues.play_media(
             queue_id=self._queue_id(player_id),
             media=list(tracks),
-            option=queue_option,
+            option=load_option,
+            shuffle=(
+                queue.shuffle_enabled if load_option != queue_option and queue is not None else None
+            ),
         )
         if queue_option in (QueueOption.PLAY, QueueOption.REPLACE):
-            # play_index is only sent for a song inside a list (a tap, or "Play Album from
-            # here"); the list menu's own Play Now rows omit it, so the jump is skipped.
-            idx = int(play_index) if play_index is not None else 0
             if idx:
                 # play_index is the song's position in the list, not in the queue: PLAY
                 # keeps the existing items and inserts the list after the current one, so
